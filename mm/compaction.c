@@ -722,7 +722,10 @@ int compact_pgdat(pg_data_t *pgdat, int order)
 		.sync = false,
 	};
 
-	return __compact_pgdat(pgdat, &cc);
+	if (!order)
+		return;
+
+	__compact_pgdat(pgdat, &cc);
 }
 
 static int compact_node(int nid)
