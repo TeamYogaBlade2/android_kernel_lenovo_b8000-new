@@ -73,12 +73,12 @@ out:
  *
  * Returns 0 on success, < 0 indicates an internal error.
  */
-static int add_aeb(struct ubi_attach_info *ai, struct list_head *list,
+static int add_aeb(struct ubi_scan_info *ai, struct list_head *list,
 		   int pnum, int ec, int scrub)
 {
-	struct ubi_ainf_peb *aeb;
+	struct ubi_scan_leb *aeb;
 
-	aeb = kmem_cache_alloc(ai->aeb_slab_cache, GFP_KERNEL);
+	aeb = kmem_cache_alloc(ai->scan_leb_slab, GFP_KERNEL);
 	if (!aeb)
 		return -ENOMEM;
 
@@ -103,27 +103,27 @@ static int add_aeb(struct ubi_attach_info *ai, struct list_head *list,
 }
 
 /**
- * add_vol - create and add a new volume to ubi_attach_info.
- * @ai: ubi_attach_info object
+ * add_vol - create and add a new volume to ubi_scan_info.
+ * @ai: ubi_scan_info object
  * @vol_id: VID of the new volume
  * @used_ebs: number of used EBS
  * @data_pad: data padding value of the new volume
  * @vol_type: volume type
  * @last_eb_bytes: number of bytes in the last LEB
  *
- * Returns the new struct ubi_ainf_volume on success.
+ * Returns the new struct ubi_scan_volume on success.
  * NULL indicates an error.
  */
-static struct ubi_ainf_volume *add_vol(struct ubi_attach_info *ai, int vol_id,
+static struct ubi_scan_volume *add_vol(struct ubi_scan_info *ai, int vol_id,
 				       int used_ebs, int data_pad, u8 vol_type,
 				       int last_eb_bytes)
 {
-	struct ubi_ainf_volume *av;
+	struct ubi_scan_volume *av;
 	struct rb_node **p = &ai->volumes.rb_node, *parent = NULL;
 
 	while (*p) {
 		parent = *p;
-		av = rb_entry(parent, struct ubi_ainf_volume, rb);
+		av = rb_entry(parent, struct ubi_scan_volume, rb);
 
 		if (vol_id > av->vol_id)
 			p = &(*p)->rb_left;
@@ -131,7 +131,7 @@ static struct ubi_ainf_volume *add_vol(struct ubi_attach_info *ai, int vol_id,
 			p = &(*p)->rb_right;
 	}
 
-	av = kmalloc(sizeof(struct ubi_ainf_volume), GFP_KERNEL);
+	av = kmalloc(sizeof(struct ubi_scan_volume), GFP_KERNEL);
 	if (!av)
 		goto out;
 
@@ -156,22 +156,22 @@ out:
 /**
  * assign_aeb_to_av - assigns a SEB to a given ainf_volume and removes it
  * from it's original list.
- * @ai: ubi_attach_info object
+ * @ai: ubi_scan_info object
  * @aeb: the to be assigned SEB
  * @av: target scan volume
  */
-static void assign_aeb_to_av(struct ubi_attach_info *ai,
-			     struct ubi_ainf_peb *aeb,
-			     struct ubi_ainf_volume *av)
+static void assign_aeb_to_av(struct ubi_scan_info *ai,
+			     struct ubi_scan_leb *aeb,
+			     struct ubi_scan_volume *av)
 {
-	struct ubi_ainf_peb *tmp_aeb;
+	struct ubi_scan_leb *tmp_aeb;
 	struct rb_node **p = &ai->volumes.rb_node, *parent = NULL;
 
 	p = &av->root.rb_node;
 	while (*p) {
 		parent = *p;
 
-		tmp_aeb = rb_entry(parent, struct ubi_ainf_peb, u.rb);
+		tmp_aeb = rb_entry(parent, struct ubi_scan_leb, u.rb);
 		if (aeb->lnum != tmp_aeb->lnum) {
 			if (aeb->lnum < tmp_aeb->lnum)
 				p = &(*p)->rb_left;
@@ -200,17 +200,17 @@ static void assign_aeb_to_av(struct ubi_attach_info *ai,
  *
  * Returns 0 on success, < 0 indicates an internal error.
  */
-static int update_vol(struct ubi_device *ubi, struct ubi_attach_info *ai,
-		      struct ubi_ainf_volume *av, struct ubi_vid_hdr *new_vh,
-		      struct ubi_ainf_peb *new_aeb)
+static int update_vol(struct ubi_device *ubi, struct ubi_scan_info *ai,
+		      struct ubi_scan_volume *av, struct ubi_vid_hdr *new_vh,
+		      struct ubi_scan_leb *new_aeb)
 {
 	struct rb_node **p = &av->root.rb_node, *parent = NULL;
-	struct ubi_ainf_peb *aeb, *victim;
+	struct ubi_scan_leb *aeb, *victim;
 	int cmp_res;
 
 	while (*p) {
 		parent = *p;
-		aeb = rb_entry(parent, struct ubi_ainf_peb, u.rb);
+		aeb = rb_entry(parent, struct ubi_scan_leb, u.rb);
 
 		if (be32_to_cpu(new_vh->lnum) != aeb->lnum) {
 			if (be32_to_cpu(new_vh->lnum) < aeb->lnum)
@@ -227,18 +227,18 @@ static int update_vol(struct ubi_device *ubi, struct ubi_attach_info *ai,
 		 */
 		if (aeb->pnum == new_aeb->pnum) {
 			ubi_assert(aeb->lnum == new_aeb->lnum);
-			kmem_cache_free(ai->aeb_slab_cache, new_aeb);
+			kmem_cache_free(ai->scan_leb_slab, new_aeb);
 
 			return 0;
 		}
 
-		cmp_res = ubi_compare_lebs(ubi, aeb, new_aeb->pnum, new_vh);
+		cmp_res = compare_lebs(ubi, aeb, new_aeb->pnum, new_vh);
 		if (cmp_res < 0)
 			return cmp_res;
 
 		/* new_aeb is newer */
 		if (cmp_res & 1) {
-			victim = kmem_cache_alloc(ai->aeb_slab_cache,
+			victim = kmem_cache_alloc(ai->scan_leb_slab,
 				GFP_KERNEL);
 			if (!victim)
 				return -ENOMEM;
@@ -258,7 +258,7 @@ static int update_vol(struct ubi_device *ubi, struct ubi_attach_info *ai,
 			aeb->pnum = new_aeb->pnum;
 			aeb->copy_flag = new_vh->copy_flag;
 			aeb->scrub = new_aeb->scrub;
-			kmem_cache_free(ai->aeb_slab_cache, new_aeb);
+			kmem_cache_free(ai->scan_leb_slab, new_aeb);
 
 		/* new_aeb is older */
 		} else {
@@ -296,17 +296,17 @@ static int update_vol(struct ubi_device *ubi, struct ubi_attach_info *ai,
  *
  * Returns 0 on success, < 0 indicates an internal error.
  */
-static int process_pool_aeb(struct ubi_device *ubi, struct ubi_attach_info *ai,
+static int process_pool_aeb(struct ubi_device *ubi, struct ubi_scan_info *ai,
 			    struct ubi_vid_hdr *new_vh,
-			    struct ubi_ainf_peb *new_aeb)
+			    struct ubi_scan_leb *new_aeb)
 {
-	struct ubi_ainf_volume *av, *tmp_av = NULL;
+	struct ubi_scan_volume *av, *tmp_av = NULL;
 	struct rb_node **p = &ai->volumes.rb_node, *parent = NULL;
 	int found = 0;
 
 	if (be32_to_cpu(new_vh->vol_id) == UBI_FM_SB_VOLUME_ID ||
 		be32_to_cpu(new_vh->vol_id) == UBI_FM_DATA_VOLUME_ID) {
-		kmem_cache_free(ai->aeb_slab_cache, new_aeb);
+		kmem_cache_free(ai->scan_leb_slab, new_aeb);
 
 		return 0;
 	}
@@ -314,7 +314,7 @@ static int process_pool_aeb(struct ubi_device *ubi, struct ubi_attach_info *ai,
 	/* Find the volume this SEB belongs to */
 	while (*p) {
 		parent = *p;
-		tmp_av = rb_entry(parent, struct ubi_ainf_volume, rb);
+		tmp_av = rb_entry(parent, struct ubi_scan_volume, rb);
 
 		if (be32_to_cpu(new_vh->vol_id) > tmp_av->vol_id)
 			p = &(*p)->rb_left;
@@ -346,21 +346,21 @@ static int process_pool_aeb(struct ubi_device *ubi, struct ubi_attach_info *ai,
  * @ai: UBI attach info object
  * @pnum: The PEB to be unmapped
  */
-static void unmap_peb(struct ubi_attach_info *ai, int pnum)
+static void unmap_peb(struct ubi_scan_info *ai, int pnum)
 {
-	struct ubi_ainf_volume *av;
+	struct ubi_scan_volume *av;
 	struct rb_node *node, *node2;
-	struct ubi_ainf_peb *aeb;
+	struct ubi_scan_leb *aeb;
 
 	for (node = rb_first(&ai->volumes); node; node = rb_next(node)) {
-		av = rb_entry(node, struct ubi_ainf_volume, rb);
+		av = rb_entry(node, struct ubi_scan_volume, rb);
 
 		for (node2 = rb_first(&av->root); node2;
 		     node2 = rb_next(node2)) {
-			aeb = rb_entry(node2, struct ubi_ainf_peb, u.rb);
+			aeb = rb_entry(node2, struct ubi_scan_leb, u.rb);
 			if (aeb->pnum == pnum) {
 				rb_erase(&aeb->u.rb, &av->root);
-				kmem_cache_free(ai->aeb_slab_cache, aeb);
+				kmem_cache_free(ai->scan_leb_slab, aeb);
 				return;
 			}
 		}
@@ -380,13 +380,13 @@ static void unmap_peb(struct ubi_attach_info *ai, int pnum)
  * Returns 0 on success, if the pool is unusable UBI_BAD_FASTMAP is returned.
  * < 0 indicates an internal error.
  */
-static int scan_pool(struct ubi_device *ubi, struct ubi_attach_info *ai,
+static int scan_pool(struct ubi_device *ubi, struct ubi_scan_info *ai,
 		     int *pebs, int pool_size, unsigned long long *max_sqnum,
 		     struct list_head *eba_orphans, struct list_head *free)
 {
 	struct ubi_vid_hdr *vh;
 	struct ubi_ec_hdr *ech;
-	struct ubi_ainf_peb *new_aeb, *tmp_aeb;
+	struct ubi_scan_leb *new_aeb, *tmp_aeb;
 	int i, pnum, err, found_orphan, ret = 0;
 
 	ech = kzalloc(ubi->ec_hdr_alsize, GFP_KERNEL);
@@ -456,11 +456,11 @@ static int scan_pool(struct ubi_device *ubi, struct ubi_attach_info *ai,
 				}
 			}
 			if (found_orphan) {
-				kmem_cache_free(ai->aeb_slab_cache, tmp_aeb);
+				kmem_cache_free(ai->scan_leb_slab, tmp_aeb);
 				list_del(&tmp_aeb->u.list);
 			}
 
-			new_aeb = kmem_cache_alloc(ai->aeb_slab_cache,
+			new_aeb = kmem_cache_alloc(ai->scan_leb_slab,
 						   GFP_KERNEL);
 			if (!new_aeb) {
 				ret = -ENOMEM;
@@ -501,10 +501,10 @@ out:
  * count_fastmap_pebs - Counts the PEBs found by fastmap.
  * @ai: The UBI attach info object
  */
-static int count_fastmap_pebs(struct ubi_attach_info *ai)
+static int count_fastmap_pebs(struct ubi_scan_info *ai)
 {
-	struct ubi_ainf_peb *aeb;
-	struct ubi_ainf_volume *av;
+	struct ubi_scan_leb *aeb;
+	struct ubi_scan_volume *av;
 	struct rb_node *rb1, *rb2;
 	int n = 0;
 
@@ -522,7 +522,7 @@ static int count_fastmap_pebs(struct ubi_attach_info *ai)
 }
 
 /**
- * ubi_attach_fastmap - creates ubi_attach_info from a fastmap.
+ * ubi_attach_fastmap - creates ubi_scan_info from a fastmap.
  * @ubi: UBI device object
  * @ai: UBI attach info object
  * @fm: the fastmap to be attached
@@ -531,12 +531,12 @@ static int count_fastmap_pebs(struct ubi_attach_info *ai)
  * < 0 indicates an internal error.
  */
 static int ubi_attach_fastmap(struct ubi_device *ubi,
-			      struct ubi_attach_info *ai,
+			      struct ubi_scan_info *ai,
 			      struct ubi_fastmap_layout *fm)
 {
 	struct list_head used, eba_orphans, free;
-	struct ubi_ainf_volume *av;
-	struct ubi_ainf_peb *aeb, *tmp_aeb, *_tmp_aeb;
+	struct ubi_scan_volume *av;
+	struct ubi_scan_leb *aeb, *tmp_aeb, *_tmp_aeb;
 	struct ubi_ec_hdr *ech;
 	struct ubi_fm_sb *fmsb;
 	struct ubi_fm_hdr *fmhdr;
@@ -559,10 +559,10 @@ static int ubi_attach_fastmap(struct ubi_device *ubi,
 	ai->volumes = RB_ROOT;
 	ai->min_ec = UBI_MAX_ERASECOUNTER;
 
-	ai->aeb_slab_cache = kmem_cache_create("ubi_ainf_peb_slab",
-					       sizeof(struct ubi_ainf_peb),
+	ai->scan_leb_slab = kmem_cache_create("ubi_scan_leb_slab",
+					       sizeof(struct ubi_scan_leb),
 					       0, 0, NULL);
-	if (!ai->aeb_slab_cache) {
+	if (!ai->scan_leb_slab) {
 		ret = -ENOMEM;
 		goto fail;
 	}
@@ -739,7 +739,7 @@ static int ubi_attach_fastmap(struct ubi_device *ubi,
 			 * queue.
 			 */
 			if (!aeb) {
-				aeb = kmem_cache_alloc(ai->aeb_slab_cache,
+				aeb = kmem_cache_alloc(ai->scan_leb_slab,
 						       GFP_KERNEL);
 				if (!aeb) {
 					ret = -ENOMEM;
@@ -845,7 +845,7 @@ fail:
  * UBI_BAD_FASTMAP if one was found but is not usable.
  * < 0 indicates an internal error.
  */
-int ubi_scan_fastmap(struct ubi_device *ubi, struct ubi_attach_info *ai,
+int ubi_scan_fastmap(struct ubi_device *ubi, struct ubi_scan_info *ai,
 		     int fm_anchor)
 {
 	struct ubi_fm_sb *fmsb, *fmsb2;
@@ -1227,7 +1227,7 @@ static int ubi_write_fastmap(struct ubi_device *ubi,
 	fmh->vol_count = cpu_to_be32(vol_count);
 	fmh->bad_peb_count = cpu_to_be32(ubi->bad_peb_count);
 
-	avhdr->sqnum = cpu_to_be64(ubi_next_sqnum(ubi));
+	avhdr->sqnum = cpu_to_be64(next_sqnum(ubi));
 	avhdr->lnum = 0;
 
 	spin_unlock(&ubi->wl_lock);
@@ -1250,7 +1250,7 @@ static int ubi_write_fastmap(struct ubi_device *ubi,
 					   ubi->fm_size));
 
 	for (i = 1; i < new_fm->used_blocks; i++) {
-		dvhdr->sqnum = cpu_to_be64(ubi_next_sqnum(ubi));
+		dvhdr->sqnum = cpu_to_be64(next_sqnum(ubi));
 		dvhdr->lnum = cpu_to_be32(i);
 		dbg_bld("writing fastmap data to PEB %i sqnum %llu",
 			new_fm->e[i]->pnum, be64_to_cpu(dvhdr->sqnum));
@@ -1355,7 +1355,7 @@ static int invalidate_fastmap(struct ubi_device *ubi,
 	/* deleting the current fastmap SB is not enough, an old SB may exist,
 	 * so create a (corrupted) SB such that fastmap will find it and fall
 	 * back to scanning mode in any case */
-	vh->sqnum = cpu_to_be64(ubi_next_sqnum(ubi));
+	vh->sqnum = cpu_to_be64(next_sqnum(ubi));
 	ret = ubi_io_write_vid_hdr(ubi, fm->e[0]->pnum, vh);
 
 	for (i = 0; i < fm->used_blocks; i++)

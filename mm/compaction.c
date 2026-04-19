@@ -16,6 +16,10 @@
 #include <linux/sysfs.h>
 #include "internal.h"
 
+#ifdef CONFIG_HAS_EARLYSUSPEND
+#include <linux/earlysuspend.h>
+#endif
+
 #define CREATE_TRACE_POINTS
 #include <trace/events/compaction.h>
 
@@ -114,6 +118,11 @@ static bool suitable_migration_target(struct page *page)
 	/* Don't interfere with memory hot-remove or the min_free_kbytes blocks */
 	if (migratetype == MIGRATE_ISOLATE || migratetype == MIGRATE_RESERVE)
 		return false;
+
+#ifdef CONFIG_MTKPASR
+	if (migratetype == MIGRATE_MTKPASR)
+		return false;
+#endif
 
 	/* If the page is a large free page, then allow migration */
 	if (PageBuddy(page) && page_order(page) >= pageblock_order)
@@ -400,176 +409,7 @@ static isolate_migrate_t isolate_migratepages(struct zone *zone,
 
 	trace_mm_compaction_isolate_migratepages(nr_scanned, nr_isolated);
 
-	count_compact_events(COMPACTMIGRATE_SCANNED, nr_scanned);
-	if (nr_isolated)
-		count_compact_events(COMPACTISOLATED, nr_isolated);
-
-	return low_pfn;
-}
-
-/**
- * isolate_migratepages_range() - isolate migrate-able pages in a PFN range
- * @cc:        Compaction control structure.
- * @start_pfn: The first PFN to start isolating.
- * @end_pfn:   The one-past-last PFN.
- *
- * Returns zero if isolation fails fatally due to e.g. pending signal.
- * Otherwise, function returns one-past-the-last PFN of isolated page
- * (which may be greater than end_pfn if end fell in a middle of a THP page).
- */
-unsigned long
-isolate_migratepages_range(struct compact_control *cc, unsigned long start_pfn,
-							unsigned long end_pfn)
-{
-	unsigned long pfn, block_end_pfn;
-
-	/* Scan block by block. First and last block may be incomplete */
-	pfn = start_pfn;
-	block_end_pfn = ALIGN(pfn + 1, pageblock_nr_pages);
-
-	for (; pfn < end_pfn; pfn = block_end_pfn,
-				block_end_pfn += pageblock_nr_pages) {
-
-		block_end_pfn = min(block_end_pfn, end_pfn);
-
-		if (!pageblock_pfn_to_page(pfn, block_end_pfn, cc->zone))
-			continue;
-
-		pfn = isolate_migratepages_block(cc, pfn, block_end_pfn,
-							ISOLATE_UNEVICTABLE);
-
-		/*
-		 * In case of fatal failure, release everything that might
-		 * have been isolated in the previous iteration, and signal
-		 * the failure back to caller.
-		 */
-		if (!pfn) {
-			putback_movable_pages(&cc->migratepages);
-			cc->nr_migratepages = 0;
-			break;
-		}
-
-		if (cc->nr_migratepages == COMPACT_CLUSTER_MAX)
-			break;
-	}
-	acct_isolated(cc->zone, cc);
-
-	return pfn;
-}
-
-#endif /* CONFIG_COMPACTION || CONFIG_CMA */
-#ifdef CONFIG_COMPACTION
-/*
- * Based on information in the current compact_control, find blocks
- * suitable for isolating free pages from and then isolate them.
- */
-static void isolate_freepages(struct compact_control *cc)
-{
-	struct zone *zone = cc->zone;
-	struct page *page;
-	unsigned long block_start_pfn;	/* start of current pageblock */
-	unsigned long isolate_start_pfn; /* exact pfn we start at */
-	unsigned long block_end_pfn;	/* end of current pageblock */
-	unsigned long low_pfn;	     /* lowest pfn scanner is able to scan */
-	int nr_freepages = cc->nr_freepages;
-	struct list_head *freelist = &cc->freepages;
-
-	/*
-	 * Initialise the free scanner. The starting point is where we last
-	 * successfully isolated from, zone-cached value, or the end of the
-	 * zone when isolating for the first time. For looping we also need
-	 * this pfn aligned down to the pageblock boundary, because we do
-	 * block_start_pfn -= pageblock_nr_pages in the for loop.
-	 * For ending point, take care when isolating in last pageblock of a
-	 * a zone which ends in the middle of a pageblock.
-	 * The low boundary is the end of the pageblock the migration scanner
-	 * is using.
-	 */
-	isolate_start_pfn = cc->free_pfn;
-	block_start_pfn = cc->free_pfn & ~(pageblock_nr_pages-1);
-	block_end_pfn = min(block_start_pfn + pageblock_nr_pages,
-						zone_end_pfn(zone));
-	low_pfn = ALIGN(cc->migrate_pfn + 1, pageblock_nr_pages);
-
-	/*
-	 * Isolate free pages until enough are available to migrate the
-	 * pages on cc->migratepages. We stop searching if the migrate
-	 * and free page scanners meet or enough free pages are isolated.
-	 */
-	for (; block_start_pfn >= low_pfn && cc->nr_migratepages > nr_freepages;
-				block_end_pfn = block_start_pfn,
-				block_start_pfn -= pageblock_nr_pages,
-				isolate_start_pfn = block_start_pfn) {
-		unsigned long isolated;
-
-		/*
-		 * This can iterate a massively long zone without finding any
-		 * suitable migration targets, so periodically check if we need
-		 * to schedule, or even abort async compaction.
-		 */
-		if (!(block_start_pfn % (SWAP_CLUSTER_MAX * pageblock_nr_pages))
-						&& compact_should_abort(cc))
-			break;
-
-		page = pageblock_pfn_to_page(block_start_pfn, block_end_pfn,
-									zone);
-		if (!page)
-			continue;
-
-		/* Check the block is suitable for migration */
-		if (!suitable_migration_target(page))
-			continue;
-
-		/* If isolation recently failed, do not retry */
-		if (!isolation_suitable(cc, page))
-			continue;
-
-		/* Found a block suitable for isolating free pages from. */
-		isolated = isolate_freepages_block(cc, &isolate_start_pfn,
-					block_end_pfn, freelist, false);
-		nr_freepages += isolated;
-
-		/*
-		 * Remember where the free scanner should restart next time,
-		 * which is where isolate_freepages_block() left off.
-		 * But if it scanned the whole pageblock, isolate_start_pfn
-		 * now points at block_end_pfn, which is the start of the next
-		 * pageblock.
-		 * In that case we will however want to restart at the start
-		 * of the previous pageblock.
-		 */
-		cc->free_pfn = (isolate_start_pfn < block_end_pfn) ?
-				isolate_start_pfn :
-				block_start_pfn - pageblock_nr_pages;
-
-		/*
-		 * Set a flag that we successfully isolated in this pageblock.
-		 * In the next loop iteration, zone->compact_cached_free_pfn
-		 * will not be updated and thus it will effectively contain the
-		 * highest pageblock we isolated pages from.
-		 */
-		if (isolated)
-			cc->finished_update_free = true;
-
-		/*
-		 * isolate_freepages_block() might have aborted due to async
-		 * compaction being contended
-		 */
-		if (cc->contended)
-			break;
-	}
-
-	/* split_free_page does not map the pages */
-	map_pages(freelist);
-
-	/*
-	 * If we crossed the migrate scanner, we want to keep it that way
-	 * so that compact_finished() may detect this
-	 */
-	if (block_start_pfn < low_pfn)
-		cc->free_pfn = cc->migrate_pfn;
-
-	cc->nr_freepages = nr_freepages;
+	return ISOLATE_SUCCESS;
 }
 
 /*
@@ -763,6 +603,11 @@ static int compact_zone(struct zone *zone, struct compact_control *cc)
 		if (err) {
 			putback_lru_pages(&cc->migratepages);
 			cc->nr_migratepages = 0;
+                        /*
+                         * kernel patch
+                         * commit: 7a08b440fa93e036968102597c8a2ab809a9bdc4 
+                         * https://android.googlesource.com/kernel/common/+/7a08b440fa93e036968102597c8a2ab809a9bdc4%5E!/#F0
+                         */
 			if (err == -ENOMEM) {
 				ret = COMPACT_PARTIAL;
 				goto out;
@@ -891,10 +736,7 @@ int compact_pgdat(pg_data_t *pgdat, int order)
 		.sync = false,
 	};
 
-	if (!order)
-		return;
-
-	__compact_pgdat(pgdat, &cc);
+	return __compact_pgdat(pgdat, &cc);
 }
 
 static int compact_node(int nid)
@@ -968,3 +810,62 @@ void compaction_unregister_node(struct node *node)
 	return device_remove_file(&node->dev, &dev_attr_compact);
 }
 #endif /* CONFIG_SYSFS && CONFIG_NUMA */
+
+#ifdef CONFIG_HAS_EARLYSUSPEND
+extern void drop_pagecache(void);
+//extern void kick_lmk_from_compaction(gfp_t);
+static void kick_compaction_early_suspend(struct early_suspend *h)
+{
+	struct zone *z = &NODE_DATA(0)->node_zones[ZONE_NORMAL];
+	int status;
+	int retry = 3;
+	int safe_order = THREAD_SIZE_ORDER + 1;	
+	gfp_t gfp_mask = GFP_KERNEL;
+
+	/* Check whether gfp is restricted. */
+	if (gfp_mask != (gfp_mask & gfp_allowed_mask)) {
+		printk("XXXXXX GFP is restricted! XXXXXX\n");
+		return;
+	}
+
+	/* We try retry times at most. */
+	while (retry > 0) {
+		/* If it is safe under low watermark, then break. */
+		if (zone_watermark_ok(z, safe_order, low_wmark_pages(z), 0, 0))
+			break;
+		status = compact_zone_order(z, safe_order, gfp_mask, true);
+		--retry;
+	}
+}
+
+#ifdef CONFIG_MTKPASR
+extern void shrink_mtkpasr_late_resume(void);
+#endif
+static void kick_compaction_late_resume(struct early_suspend *h)
+{
+#ifdef CONFIG_MTKPASR
+	shrink_mtkpasr_late_resume();
+#endif
+}
+
+static struct early_suspend kick_compaction_early_suspend_desc = {
+	.level = EARLY_SUSPEND_LEVEL_DISABLE_FB + 1,
+	.suspend = kick_compaction_early_suspend,
+	.resume = kick_compaction_late_resume,
+};
+
+static int __init compaction_init(void)
+{
+	printk("@@@@@@ [%s] Register early suspend callback @@@@@@\n",__FUNCTION__);
+	register_early_suspend(&kick_compaction_early_suspend_desc);
+	return 0;
+}
+static void __exit compaction_exit(void)
+{
+	printk("@@@@@@ [%s] Unregister early suspend callback @@@@@@\n",__FUNCTION__);
+	unregister_early_suspend(&kick_compaction_early_suspend_desc);
+}
+
+module_init(compaction_init);
+module_exit(compaction_exit);
+#endif

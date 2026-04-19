@@ -793,6 +793,10 @@ static int usbdev_open(struct inode *inode, struct file *file)
 	usb_unlock_device(dev);
 	snoop(&dev->dev, "opened by process %d: %s\n", task_pid_nr(current),
 			current->comm);
+
+	MYDBG("opened by process %d: %s\n", task_pid_nr(current),
+			current->comm);	
+
 	return ret;
 
  out_unlock_device:
@@ -1082,9 +1086,6 @@ static int proc_setintf(struct dev_state *ps, void __user *arg)
 		return -EFAULT;
 	if ((ret = checkintf(ps, setintf.interface)))
 		return ret;
-
-	destroy_async_on_interface(ps, setintf.interface);
-
 	return usb_set_interface(ps->dev, setintf.interface,
 			setintf.altsetting);
 }

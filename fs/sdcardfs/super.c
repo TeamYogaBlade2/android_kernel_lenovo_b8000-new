@@ -1,21 +1,12 @@
 /*
- * fs/sdcardfs/super.c
- *
- * Copyright (c) 2013 Samsung Electronics Co. Ltd
- *   Authors: Daeho Jeong, Woojoong Lee, Seunghwan Hyun,
- *               Sunghwan Yun, Sungjong Seo
- *
- * This program has been developed as a stackable file system based on
- * the WrapFS which written by
- *
  * Copyright (c) 1998-2011 Erez Zadok
- * Copyright (c) 2009     Shrikar Archak
+ * Copyright (c) 2009	   Shrikar Archak
  * Copyright (c) 2003-2011 Stony Brook University
  * Copyright (c) 2003-2011 The Research Foundation of SUNY
  *
- * This file is dual licensed.  It may be redistributed and/or modified
- * under the terms of the Apache 2.0 License OR version 2 of the GNU
- * General Public License.
+ * This program is free software; you can redistribute it and/or modify
+ * it under the terms of the GNU General Public License version 2 as
+ * published by the Free Software Foundation.
  */
 
 #include "sdcardfs.h"
@@ -36,11 +27,6 @@ static void sdcardfs_put_super(struct super_block *sb)
 	if (!spd)
 		return;
 
-	if(spd->obbpath_s) {
-		kfree(spd->obbpath_s);
-		path_put(&spd->obbpath);
-	}
-
 	/* decrement lower super references */
 	s = sdcardfs_lower_super(sb);
 	sdcardfs_set_lower_super(sb, NULL);
@@ -54,32 +40,33 @@ static int sdcardfs_statfs(struct dentry *dentry, struct kstatfs *buf)
 {
 	int err;
 	struct path lower_path;
+
+#if defined(LOWER_FS_MIN_FREE_SIZE)
 	u32 min_blocks;
-	struct sdcardfs_sb_info *sbi = SDCARDFS_SB(dentry->d_sb);
+#endif
 
 	sdcardfs_get_lower_path(dentry, &lower_path);
 	err = vfs_statfs(&lower_path, buf);
 	sdcardfs_put_lower_path(dentry, &lower_path);
 
-	if (sbi->options.reserved_mb) {
-		/* Invalid statfs informations. */
-		if (buf->f_bsize == 0) {
-			printk(KERN_ERR "Returned block size is zero.\n");
-			return -EINVAL;
-		}
-
-		min_blocks = ((sbi->options.reserved_mb * 1024 * 1024)/buf->f_bsize);
-		buf->f_blocks -= min_blocks;
-
-		if (buf->f_bavail > min_blocks)
-			buf->f_bavail -= min_blocks;
-		else
-			buf->f_bavail = 0;
-
-		/* Make reserved blocks invisiable to media storage */
-		buf->f_bfree = buf->f_bavail;
+#if defined(LOWER_FS_MIN_FREE_SIZE)
+	/* Invalid statfs informations. */
+	if (buf->f_bsize == 0) {
+		printk(KERN_ERR "Returned block size is zero.\n");
+		return -EINVAL;
 	}
 
+	min_blocks = (LOWER_FS_MIN_FREE_SIZE/buf->f_bsize);
+	buf->f_blocks -= min_blocks;
+
+	if (buf->f_bavail > min_blocks)
+		buf->f_bavail -= min_blocks;
+	else
+		buf->f_bavail = 0;
+
+	/* Make reserved blocks invisiable to media storage */
+	buf->f_bfree = buf->f_bavail;
+#endif
 	/* set return buf to our f/s to avoid confusing user-level utils */
 	buf->f_type = SDCARDFS_SUPER_MAGIC;
 
@@ -94,6 +81,7 @@ static int sdcardfs_remount_fs(struct super_block *sb, int *flags, char *options
 {
 	int err = 0;
 
+	SDFS_DBG("options: %s \n",options);
 	/*
 	 * The VFS will take care of "ro" and "rw" flags among others.  We
 	 * can safely accept a few flags (RDONLY, MANDLOCK), and honor
@@ -119,7 +107,7 @@ static void sdcardfs_evict_inode(struct inode *inode)
 	struct inode *lower_inode;
 
 	truncate_inode_pages(&inode->i_data, 0);
-	clear_inode(inode);
+	end_writeback(inode);
 	/*
 	 * Decrement a reference to a lower_inode, which was incremented
 	 * by our read_inode when it was created initially.
@@ -141,6 +129,7 @@ static struct inode *sdcardfs_alloc_inode(struct super_block *sb)
 	memset(i, 0, offsetof(struct sdcardfs_inode_info, vfs_inode));
 
 	i->vfs_inode.i_version = 1;
+    //printk(KERN_INFO "sdcardfs: %s(%d)-> i_mode=%o \n", __FUNCTION__, __LINE__, i->vfs_inode.i_mode);
 	return &i->vfs_inode;
 }
 
@@ -200,12 +189,8 @@ static int sdcardfs_show_options(struct seq_file *m, struct dentry *root)
 	if (opts->fs_low_gid != 0)
 		seq_printf(m, ",gid=%u", opts->fs_low_gid);
 
-	if (opts->multiuser)
-		seq_printf(m, ",multiuser");
-
-	if (opts->reserved_mb != 0)
-		seq_printf(m, ",reserved=%uMB", opts->reserved_mb);
-
+	seq_printf(m, ",derive=%d", opts->derive);
+	seq_printf(m, ",write_gid=%d", opts->write_gid);
 	return 0;
 };
 

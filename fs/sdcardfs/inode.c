@@ -1,21 +1,12 @@
 /*
- * fs/sdcardfs/inode.c
- *
- * Copyright (c) 2013 Samsung Electronics Co. Ltd
- *   Authors: Daeho Jeong, Woojoong Lee, Seunghwan Hyun,
- *               Sunghwan Yun, Sungjong Seo
- *
- * This program has been developed as a stackable file system based on
- * the WrapFS which written by
- *
  * Copyright (c) 1998-2011 Erez Zadok
- * Copyright (c) 2009     Shrikar Archak
+ * Copyright (c) 2009	   Shrikar Archak
  * Copyright (c) 2003-2011 Stony Brook University
  * Copyright (c) 2003-2011 The Research Foundation of SUNY
  *
- * This file is dual licensed.  It may be redistributed and/or modified
- * under the terms of the Apache 2.0 License OR version 2 of the GNU
- * General Public License.
+ * This program is free software; you can redistribute it and/or modify
+ * it under the terms of the GNU General Public License version 2 as
+ * published by the Free Software Foundation.
  */
 
 #include "sdcardfs.h"
@@ -23,70 +14,78 @@
 /* Do not directly use this function. Use OVERRIDE_CRED() instead. */
 const struct cred * override_fsids(struct sdcardfs_sb_info* sbi)
 {
-	struct cred * cred;
-	const struct cred * old_cred;
+	struct cred * cred; 
+	const struct cred * old_cred; 
 
-	cred = prepare_creds();
-	if (!cred)
-		return NULL;
+	cred = prepare_creds(); 
+	if (!cred) 
+		return NULL; 
 
 	cred->fsuid = sbi->options.fs_low_uid;
-	cred->fsgid = sbi->options.fs_low_gid;
+	cred->fsgid = sbi->options.fs_low_gid; 
 
-	old_cred = override_creds(cred);
+	old_cred = override_creds(cred); 
 
-	return old_cred;
+	return old_cred; 
 }
 
 /* Do not directly use this function, use REVERT_CRED() instead. */
 void revert_fsids(const struct cred * old_cred)
 {
-	const struct cred * cur_cred;
+	const struct cred * cur_cred; 
 
-	cur_cred = current->cred;
-	revert_creds(old_cred);
-	put_cred(cur_cred);
+	cur_cred = current->cred; 
+	revert_creds(old_cred); 
+	put_cred(cur_cred); 
 }
 
 static int sdcardfs_create(struct inode *dir, struct dentry *dentry,
-			 umode_t mode, bool want_excl)
+			 umode_t mode, struct nameidata *nd)
 {
 	int err = 0;
 	struct dentry *lower_dentry;
 	struct dentry *lower_parent_dentry = NULL;
-	struct path lower_path;
-	struct sdcardfs_sb_info *sbi = SDCARDFS_SB(dentry->d_sb);
-	const struct cred *saved_cred = NULL;
+	struct path lower_path, saved_path;
 
-	if(!check_caller_access_to_name(dir, &dentry->d_name)) {
-		err = -EACCES;
-		goto out_eacces;
+	SDFS_DBG("dentry='%s' parent='%s' \n",dentry->d_name.name,dentry->d_parent->d_name.name);
+	if (!get_caller_has_rw_locked(SDCARDFS_SB(dir->i_sb))) {
+		return -EACCES;
 	}
 
-	/* save current_cred and override it */
-	OVERRIDE_CRED(SDCARDFS_SB(dir->i_sb), saved_cred);
 
+	OVERRIDE_CRED(SDCARDFS_SB(dir->i_sb));
+	
 	sdcardfs_get_lower_path(dentry, &lower_path);
 	lower_dentry = lower_path.dentry;
 	lower_parent_dentry = lock_parent(lower_dentry);
 
+	err = mnt_want_write(lower_path.mnt);
+	if (err)
+		goto out_unlock;
+
+	pathcpy(&saved_path, &nd->path);
+	pathcpy(&nd->path, &lower_path);
+
 	/* set last 16bytes of mode field to 0664 */
-	mode = (mode & S_IFMT) | 00664;
-	err = vfs_create(lower_parent_dentry->d_inode, lower_dentry, mode, want_excl);
+	mode = (mode & S_IFMT) | 00664; 
+	err = vfs_create(lower_parent_dentry->d_inode, lower_dentry, mode, nd);
+
+	pathcpy(&nd->path, &saved_path);
 	if (err)
 		goto out;
 
-	err = sdcardfs_interpose(dentry, dir->i_sb, &lower_path, SDCARDFS_I(dir)->userid);
+	err = sdcardfs_interpose(dentry, dir->i_sb, &lower_path);
 	if (err)
 		goto out;
 	fsstack_copy_attr_times(dir, sdcardfs_lower_inode(dir));
 	fsstack_copy_inode_size(dir, lower_parent_dentry->d_inode);
 
 out:
+	mnt_drop_write(lower_path.mnt);
+out_unlock:
 	unlock_dir(lower_parent_dentry);
 	sdcardfs_put_lower_path(dentry, &lower_path);
-	REVERT_CRED(saved_cred);
-out_eacces:
+	REVERT_CRED();
 	return err;
 }
 
@@ -102,13 +101,17 @@ static int sdcardfs_link(struct dentry *old_dentry, struct inode *dir,
 	struct path lower_old_path, lower_new_path;
 
 	OVERRIDE_CRED(SDCARDFS_SB(dir->i_sb));
-
+	
 	file_size_save = i_size_read(old_dentry->d_inode);
 	sdcardfs_get_lower_path(old_dentry, &lower_old_path);
 	sdcardfs_get_lower_path(new_dentry, &lower_new_path);
 	lower_old_dentry = lower_old_path.dentry;
 	lower_new_dentry = lower_new_path.dentry;
 	lower_dir_dentry = lock_parent(lower_new_dentry);
+
+	err = mnt_want_write(lower_new_path.mnt);
+	if (err)
+		goto out_unlock;
 
 	err = vfs_link(lower_old_dentry, lower_dir_dentry->d_inode,
 		       lower_new_dentry);
@@ -124,6 +127,8 @@ static int sdcardfs_link(struct dentry *old_dentry, struct inode *dir,
 		  sdcardfs_lower_inode(old_dentry->d_inode)->i_nlink);
 	i_size_write(new_dentry->d_inode, file_size_save);
 out:
+	mnt_drop_write(lower_new_path.mnt);
+out_unlock:
 	unlock_dir(lower_dir_dentry);
 	sdcardfs_put_lower_path(old_dentry, &lower_old_path);
 	sdcardfs_put_lower_path(new_dentry, &lower_new_path);
@@ -139,21 +144,24 @@ static int sdcardfs_unlink(struct inode *dir, struct dentry *dentry)
 	struct inode *lower_dir_inode = sdcardfs_lower_inode(dir);
 	struct dentry *lower_dir_dentry;
 	struct path lower_path;
-	const struct cred *saved_cred = NULL;
+	bool has_rw;
 
-	if(!check_caller_access_to_name(dir, &dentry->d_name)) {
-		err = -EACCES;
-		goto out_eacces;
+	SDFS_DBG("dentry='%s' parent='%s' \n",dentry->d_name.name,dentry->d_parent->d_name.name);
+	has_rw = get_caller_has_rw_locked(SDCARDFS_SB(dir->i_sb));
+	if (!check_caller_access_to_name(dentry, W_OK, has_rw)) {
+	    return -EACCES;
 	}
 
-	/* save current_cred and override it */
-	OVERRIDE_CRED(SDCARDFS_SB(dir->i_sb), saved_cred);
+	OVERRIDE_CRED(SDCARDFS_SB(dir->i_sb));
 
 	sdcardfs_get_lower_path(dentry, &lower_path);
 	lower_dentry = lower_path.dentry;
 	dget(lower_dentry);
 	lower_dir_dentry = lock_parent(lower_dentry);
 
+	err = mnt_want_write(lower_path.mnt);
+	if (err)
+		goto out_unlock;
 	err = vfs_unlink(lower_dir_inode, lower_dentry);
 
 	/*
@@ -174,11 +182,12 @@ static int sdcardfs_unlink(struct inode *dir, struct dentry *dentry)
 	dentry->d_inode->i_ctime = dir->i_ctime;
 	d_drop(dentry); /* this is needed, else LTP fails (VFS won't do it) */
 out:
+	mnt_drop_write(lower_path.mnt);
+out_unlock:
 	unlock_dir(lower_dir_dentry);
 	dput(lower_dentry);
 	sdcardfs_put_lower_path(dentry, &lower_path);
-	REVERT_CRED(saved_cred);
-out_eacces:
+	REVERT_CRED();
 	return err;
 }
 
@@ -197,6 +206,9 @@ static int sdcardfs_symlink(struct inode *dir, struct dentry *dentry,
 	lower_dentry = lower_path.dentry;
 	lower_parent_dentry = lock_parent(lower_dentry);
 
+	err = mnt_want_write(lower_path.mnt);
+	if (err)
+		goto out_unlock;
 	err = vfs_symlink(lower_parent_dentry->d_inode, lower_dentry, symname);
 	if (err)
 		goto out;
@@ -207,6 +219,8 @@ static int sdcardfs_symlink(struct inode *dir, struct dentry *dentry,
 	fsstack_copy_inode_size(dir, lower_parent_dentry->d_inode);
 
 out:
+	mnt_drop_write(lower_path.mnt);
+out_unlock:
 	unlock_dir(lower_parent_dentry);
 	sdcardfs_put_lower_path(dentry, &lower_path);
 	REVERT_CRED();
@@ -214,141 +228,156 @@ out:
 }
 #endif
 
-static int touch(char *abs_path, mode_t mode) {
-	struct file *filp = filp_open(abs_path, O_RDWR|O_CREAT|O_EXCL|O_NOFOLLOW, mode);
-	if (IS_ERR(filp)) {
-		if (PTR_ERR(filp) == -EEXIST) {
-			return 0;
-		}
-		else {
-			printk(KERN_ERR "sdcardfs: failed to open(%s): %ld\n",
-						abs_path, PTR_ERR(filp));
-			return PTR_ERR(filp);
-		}
+static int touch(char* path, mode_t mode) {
+	int ret = -EINVAL;
+    struct file *file = filp_open(path, O_RDWR | O_CREAT | O_EXCL | O_NOFOLLOW, mode);
+		
+	SDFS_DBG("path='%s' \n", path);
+	if (IS_ERR(file)) {
+		if (file == -EEXIST) {
+		   SDFS_DBG("EEXIST,  path='%s' \n", path);   
+		   ret = 0;		  
+        }
+        else {
+    	    SDFS_ERR("filp_open(%s) failed\n", path);
+	        ret = PTR_ERR(file);
+        }
+		goto fail;
 	}
-	filp_close(filp, current->files);
-	return 0;
+	if (!file || !file->f_dentry) {
+		SDFS_ERR("filp_open(%s) failed\n", path);
+		goto fail;
+	}
+
+	if (file) {
+		filp_close(file, NULL);
+		file = NULL;
+	 }
+
+	ret = 0;
+
+fail:
+	SDFS_DBG("ret=%d \n", ret);   
+    return ret;
 }
 
-static int sdcardfs_mkdir(struct inode *dir, struct dentry *dentry, umode_t mode)
+int sdcardfs_mkdir(struct inode *dir, struct dentry *dentry, umode_t mode)
 {
 	int err = 0;
-	int make_nomedia_in_obb = 0;
 	struct dentry *lower_dentry;
 	struct dentry *lower_parent_dentry = NULL;
 	struct path lower_path;
-	struct sdcardfs_sb_info *sbi = SDCARDFS_SB(dentry->d_sb);
-	const struct cred *saved_cred = NULL;
-	struct sdcardfs_inode_info *pi = SDCARDFS_I(dir);
-	char *page_buf;
-	char *nomedia_dir_name;
-	char *nomedia_fullpath;
-	int fullpath_namelen;
-	int touch_err = 0;
+    bool has_rw;
 
-	if(!check_caller_access_to_name(dir, &dentry->d_name)) {
-		err = -EACCES;
-		goto out_eacces;
+	SDFS_DBG("dentry='%s' parent='%s' \n",dentry->d_name.name,dentry->d_parent->d_name.name);
+	
+	has_rw = get_caller_has_rw_locked(SDCARDFS_SB(dir->i_sb));
+	if (!check_caller_access_to_name(dentry, W_OK, has_rw)) {
+	    return -EACCES;
 	}
 
-	/* save current_cred and override it */
-	OVERRIDE_CRED(SDCARDFS_SB(dir->i_sb), saved_cred);
+	OVERRIDE_CRED(SDCARDFS_SB(dir->i_sb));
 
+#if defined(LOWER_FS_MIN_FREE_SIZE)
 	/* check disk space */
 	if (!check_min_free_space(dentry, 0, 1)) {
-		printk(KERN_INFO "sdcardfs: No minimum free space.\n");
-		err = -ENOSPC;
-		goto out_revert;
+		REVERT_CRED();
+		printk(KERN_INFO "No minimum free space.\n");
+		return -ENOSPC;
 	}
+#endif
 
-	/* the lower_dentry is negative here */
 	sdcardfs_get_lower_path(dentry, &lower_path);
 	lower_dentry = lower_path.dentry;
 	lower_parent_dentry = lock_parent(lower_dentry);
 
+	err = mnt_want_write(lower_path.mnt);
+	if (err) {
+		SDFS_ERR("err=%d \n", err); 
+		goto out_unlock;
+    }
+
 	/* set last 16bytes of mode field to 0775 */
-	mode = (mode & S_IFMT) | 00775;
+	mode = (mode & S_IFMT) | 00775; 
 	err = vfs_mkdir(lower_parent_dentry->d_inode, lower_dentry, mode);
 
-	if (err)
+	if (err) {
+        SDFS_ERR("err=%d \n", err); 
 		goto out;
+    }
 
-	/* if it is a local obb dentry, setup it with the base obbpath */
-	if(need_graft_path(dentry)) {
-
-		err = setup_obb_dentry(dentry, &lower_path);
-		if(err) {
-			/* if the sbi->obbpath is not available, the lower_path won't be
-			 * changed by setup_obb_dentry() but the lower path is saved to
-			 * its orig_path. this dentry will be revalidated later.
-			 * but now, the lower_path should be NULL */
-			sdcardfs_put_reset_lower_path(dentry);
-
-			/* the newly created lower path which saved to its orig_path or
-			 * the lower_path is the base obbpath.
-			 * therefore, an additional path_get is required */
-			path_get(&lower_path);
-		} else
-			make_nomedia_in_obb = 1;
-	}
-
-	err = sdcardfs_interpose(dentry, dir->i_sb, &lower_path, pi->userid);
-	if (err)
+	err = sdcardfs_interpose(dentry, dir->i_sb, &lower_path);
+	if (err) {
+		SDFS_ERR("err=%d \n", err); 
 		goto out;
+    }
 
 	fsstack_copy_attr_times(dir, sdcardfs_lower_inode(dir));
 	fsstack_copy_inode_size(dir, lower_parent_dentry->d_inode);
+	derive_permissions_locked(dentry);
+
 	/* update number of links on parent directory */
 	set_nlink(dir, sdcardfs_lower_inode(dir)->i_nlink);
 
-	if ((!sbi->options.multiuser) && (!strcasecmp(dentry->d_name.name, "obb"))
-		&& (pi->perm == PERM_ANDROID) && (pi->userid == 0))
-		make_nomedia_in_obb = 1;
+   /* When creating /Android/data and /Android/obb, mark them as .nomedia */
+   {
+	   struct dentry *dentry_parent = dget_parent(dentry);
+	   struct inode *parent = dentry_parent->d_inode;
+	   struct sdcardfs_inode_info *info_parent = SDCARDFS_I(parent);
+	   const char *name = dentry->d_name.name;
+       char* child_path, *nomedia, *p;
+       int ret=0; 
+	   
+       SDFS_DBG("try to create .nomedia for '%s', parent perm=%d \n",name, info_parent->perm);
+	   if (info_parent->perm == PERM_ANDROID && !strcasecmp(name, "data")) {
+		   child_path = kmalloc(PATH_MAX, GFP_KERNEL);
+		   nomedia = kmalloc(PATH_MAX, GFP_KERNEL);
+       	   p = d_path(&lower_path, child_path, PATH_MAX);
+		   if (IS_ERR(p)) {
+			   err=-ENOENT;
+               goto nomedia_out;  					 
+		   }
+		   snprintf(nomedia, PATH_MAX, "%s/.nomedia", p);
+		   SDFS_DBG("nomedia='%s', p='%s' \n",nomedia, p);
+		   ret = touch(nomedia, 0664);
+		   if (ret != 0) {
+			   SDFS_ERR("Failed to touch(%s): %d\n", nomedia, ret);
+			   err=-ENOENT;
+			   goto nomedia_out;
+		   }
+		   else {
+		   	 SDFS_NOTICE("touch(%s) successfully \n", nomedia);
+		   }
+		   nomedia_out:
+			  kfree(child_path);
+			  kfree(nomedia);		   
+		   
+	   }
+	   if (info_parent->perm == PERM_ANDROID && !strcasecmp(name, "obb")){ 
+           nomedia = kmalloc(PATH_MAX, GFP_KERNEL);
+		   struct sdcardfs_sb_info *sb_info = SDCARDFS_SB(dentry_parent->d_inode->i_sb);
 
-	/* When creating /Android/data and /Android/obb, mark them as .nomedia */
-	if (make_nomedia_in_obb ||
-		((pi->perm == PERM_ANDROID) && (!strcasecmp(dentry->d_name.name, "data")))) {
+           SDFS_DBG("sb_info->obbpath='%s', nomedia=%p \n",sb_info->obbpath, nomedia);
+		   snprintf(nomedia, PATH_MAX, "%s/.nomedia", sb_info->obbpath);
+		   ret = touch(nomedia, 0664);
+		   if (ret != 0) {
+			   SDFS_ERR("Failed to touch(%s): %d\n", nomedia, ret);
+			   err=-ENOENT;
+		   }
+		   else {
+		     SDFS_NOTICE("touch(%s) successfully \n", nomedia);
+		   }
+		   kfree(nomedia);
+	   }
+	   dput(dentry_parent);
+   }
 
-		page_buf = (char *)__get_free_page(GFP_KERNEL);
-		if (!page_buf) {
-			printk(KERN_ERR "sdcardfs: failed to allocate page buf\n");
-			goto out;
-		}
-
-		nomedia_dir_name = d_absolute_path(&lower_path, page_buf, PAGE_SIZE);
-		if (IS_ERR(nomedia_dir_name)) {
-			free_page((unsigned long)page_buf);
-			printk(KERN_ERR "sdcardfs: failed to get .nomedia dir name\n");
-			goto out;
-		}
-
-		fullpath_namelen = page_buf + PAGE_SIZE - nomedia_dir_name - 1;
-		fullpath_namelen += strlen("/.nomedia");
-		nomedia_fullpath = kzalloc(fullpath_namelen + 1, GFP_KERNEL);
-		if (!nomedia_fullpath) {
-			free_page((unsigned long)page_buf);
-			printk(KERN_ERR "sdcardfs: failed to allocate .nomedia fullpath buf\n");
-			goto out;
-		}
-
-		strcpy(nomedia_fullpath, nomedia_dir_name);
-		free_page((unsigned long)page_buf);
-		strcat(nomedia_fullpath, "/.nomedia");
-		touch_err = touch(nomedia_fullpath, 0664);
-		if (touch_err) {
-			printk(KERN_ERR "sdcardfs: failed to touch(%s): %d\n",
-							nomedia_fullpath, touch_err);
-			kfree(nomedia_fullpath);
-			goto out;
-		}
-		kfree(nomedia_fullpath);
-	}
 out:
+	mnt_drop_write(lower_path.mnt);
+out_unlock:
 	unlock_dir(lower_parent_dentry);
 	sdcardfs_put_lower_path(dentry, &lower_path);
-out_revert:
-	REVERT_CRED(saved_cred);
-out_eacces:
+	REVERT_CRED();
 	return err;
 }
 
@@ -358,23 +387,24 @@ static int sdcardfs_rmdir(struct inode *dir, struct dentry *dentry)
 	struct dentry *lower_dir_dentry;
 	int err;
 	struct path lower_path;
-	const struct cred *saved_cred = NULL;
+	bool has_rw;
 
-	if(!check_caller_access_to_name(dir, &dentry->d_name)) {
-		err = -EACCES;
-		goto out_eacces;
+	SDFS_DBG("dentry='%s' parent='%s' \n",dentry->d_name.name,dentry->d_parent->d_name.name);
+
+	has_rw = get_caller_has_rw_locked(SDCARDFS_SB(dir->i_sb));
+	if (!check_caller_access_to_name(dentry, W_OK, has_rw)) {
+	    return -EACCES;
 	}
 
-	/* save current_cred and override it */
-	OVERRIDE_CRED(SDCARDFS_SB(dir->i_sb), saved_cred);
+	OVERRIDE_CRED(SDCARDFS_SB(dir->i_sb));
 
-	/* sdcardfs_get_real_lower(): in case of remove an user's obb dentry
-	 * the dentry on the original path should be deleted. */
-	sdcardfs_get_real_lower(dentry, &lower_path);
-
+	sdcardfs_get_lower_path(dentry, &lower_path);
 	lower_dentry = lower_path.dentry;
 	lower_dir_dentry = lock_parent(lower_dentry);
 
+	err = mnt_want_write(lower_path.mnt);
+	if (err)
+		goto out_unlock;
 	err = vfs_rmdir(lower_dir_dentry->d_inode, lower_dentry);
 	if (err)
 		goto out;
@@ -387,10 +417,11 @@ static int sdcardfs_rmdir(struct inode *dir, struct dentry *dentry)
 	set_nlink(dir, lower_dir_dentry->d_inode->i_nlink);
 
 out:
+	mnt_drop_write(lower_path.mnt);
+out_unlock:
 	unlock_dir(lower_dir_dentry);
-	sdcardfs_put_real_lower(dentry, &lower_path);
-	REVERT_CRED(saved_cred);
-out_eacces:
+	sdcardfs_put_lower_path(dentry, &lower_path);
+	REVERT_CRED();
 	return err;
 }
 
@@ -409,6 +440,9 @@ static int sdcardfs_mknod(struct inode *dir, struct dentry *dentry, umode_t mode
 	lower_dentry = lower_path.dentry;
 	lower_parent_dentry = lock_parent(lower_dentry);
 
+	err = mnt_want_write(lower_path.mnt);
+	if (err)
+		goto out_unlock;
 	err = vfs_mknod(lower_parent_dentry->d_inode, lower_dentry, mode, dev);
 	if (err)
 		goto out;
@@ -420,6 +454,8 @@ static int sdcardfs_mknod(struct inode *dir, struct dentry *dentry, umode_t mode
 	fsstack_copy_inode_size(dir, lower_parent_dentry->d_inode);
 
 out:
+	mnt_drop_write(lower_path.mnt);
+out_unlock:
 	unlock_dir(lower_parent_dentry);
 	sdcardfs_put_lower_path(dentry, &lower_path);
 	REVERT_CRED();
@@ -435,25 +471,27 @@ static int sdcardfs_rename(struct inode *old_dir, struct dentry *old_dentry,
 			 struct inode *new_dir, struct dentry *new_dentry)
 {
 	int err = 0;
+	bool has_rw;
 	struct dentry *lower_old_dentry = NULL;
 	struct dentry *lower_new_dentry = NULL;
 	struct dentry *lower_old_dir_dentry = NULL;
 	struct dentry *lower_new_dir_dentry = NULL;
 	struct dentry *trap = NULL;
-	struct dentry *new_parent = NULL;
 	struct path lower_old_path, lower_new_path;
-	const struct cred *saved_cred = NULL;
 
-	if(!check_caller_access_to_name(old_dir, &old_dentry->d_name) ||
-		!check_caller_access_to_name(new_dir, &new_dentry->d_name)) {
-		err = -EACCES;
-		goto out_eacces;
-	}
+	
+	SDFS_DBG("old_dentry='%s' new_dentry='%s' \n",old_dentry->d_name.name, new_dentry->d_parent->d_name.name);	
+	has_rw = get_caller_has_rw_locked(SDCARDFS_SB(old_dir->i_sb));
+    if (!check_caller_access_to_name(old_dentry, W_OK, has_rw)) {
+       return -EACCES;
+    }
+    if (!check_caller_access_to_name(new_dentry, W_OK, has_rw)) {
+       return -EACCES;
+    }
 
-	/* save current_cred and override it */
-	OVERRIDE_CRED(SDCARDFS_SB(old_dir->i_sb), saved_cred);
+	OVERRIDE_CRED(SDCARDFS_SB(old_dir->i_sb));
 
-	sdcardfs_get_real_lower(old_dentry, &lower_old_path);
+	sdcardfs_get_lower_path(old_dentry, &lower_old_path);
 	sdcardfs_get_lower_path(new_dentry, &lower_new_path);
 	lower_old_dentry = lower_old_path.dentry;
 	lower_new_dentry = lower_new_path.dentry;
@@ -472,39 +510,41 @@ static int sdcardfs_rename(struct inode *old_dir, struct dentry *old_dentry,
 		goto out;
 	}
 
+	err = mnt_want_write(lower_old_path.mnt);
+	if (err)
+		goto out;
+	err = mnt_want_write(lower_new_path.mnt);
+	if (err)
+		goto out_drop_old_write;
+
 	err = vfs_rename(lower_old_dir_dentry->d_inode, lower_old_dentry,
 			 lower_new_dir_dentry->d_inode, lower_new_dentry);
 	if (err)
-		goto out;
+		goto out_err;
 
 	/* Copy attrs from lower dir, but i_uid/i_gid */
-	sdcardfs_copy_and_fix_attrs(new_dir, lower_new_dir_dentry->d_inode);
+	fsstack_copy_attr_all(new_dir, lower_new_dir_dentry->d_inode);
 	fsstack_copy_inode_size(new_dir, lower_new_dir_dentry->d_inode);
-
+	fix_fat_permission(new_dir); 
+	derive_permissions_locked(new_dentry);
 	if (new_dir != old_dir) {
-		sdcardfs_copy_and_fix_attrs(old_dir, lower_old_dir_dentry->d_inode);
+		fsstack_copy_attr_all(old_dir, lower_old_dir_dentry->d_inode);
 		fsstack_copy_inode_size(old_dir, lower_old_dir_dentry->d_inode);
-
-		/* update the derived permission of the old_dentry
-		 * with its new parent
-		 */
-		new_parent = dget_parent(new_dentry);
-		if(new_parent) {
-			if(old_dentry->d_inode) {
-				update_derived_permission_lock(old_dentry);
-			}
-			dput(new_parent);
-		}
+		fix_fat_permission(old_dir);
+        derive_permissions_locked(old_dentry); 
 	}
 
+out_err:
+	mnt_drop_write(lower_new_path.mnt);
+out_drop_old_write:
+	mnt_drop_write(lower_old_path.mnt);
 out:
 	unlock_rename(lower_old_dir_dentry, lower_new_dir_dentry);
 	dput(lower_old_dir_dentry);
 	dput(lower_new_dir_dentry);
-	sdcardfs_put_real_lower(old_dentry, &lower_old_path);
+	sdcardfs_put_lower_path(old_dentry, &lower_old_path);
 	sdcardfs_put_lower_path(new_dentry, &lower_new_path);
-	REVERT_CRED(saved_cred);
-out_eacces:
+	REVERT_CRED();
 	return err;
 }
 
@@ -584,24 +624,24 @@ static int sdcardfs_permission(struct inode *inode, int mask)
 
 	/*
 	 * Permission check on sdcardfs inode.
-	 * Calling process should have AID_SDCARD_RW permission
+	 * Calling process should have AID_SDCARD_RW permission 
 	 */
 	err = generic_permission(inode, mask);
 
-	/* XXX
+	/* XXX 
 	 * Original sdcardfs code calls inode_permission(lower_inode,.. )
 	 * for checking inode permission. But doing such things here seems
-	 * duplicated work, because the functions called after this func,
-	 * such as vfs_create, vfs_unlink, vfs_rename, and etc,
-	 * does exactly same thing, i.e., they calls inode_permission().
-	 * So we just let they do the things.
-	 * If there are any security hole, just uncomment following if block.
+	 * duplicated work, because the functions called after this func, 
+	 * such as vfs_create, vfs_unlink, vfs_rename, and etc, 
+	 * does exactly same thing, i.e., they calls inode_permission(). 
+	 * So we just let they do the things. 
+	 * If there are any security hole, just uncomment following if block. 
 	 */
 #if 0
 	if (!err) {
-		/*
-		 * Permission check on lower_inode(=EXT4).
-		 * we check it with AID_MEDIA_RW permission
+		/* 
+		 * Permission check on lower_inode(=EXT4). 
+		 * we check it with AID_MEDIA_RW permission 
 		 */
 		struct inode *lower_inode;
 		OVERRIDE_CRED(SDCARDFS_SB(inode->sb));
@@ -612,7 +652,7 @@ static int sdcardfs_permission(struct inode *inode, int mask)
 		REVERT_CRED();
 	}
 #endif
-	return err;
+	return err; 
 
 }
 
@@ -623,17 +663,11 @@ static int sdcardfs_getattr(struct vfsmount *mnt, struct dentry *dentry,
 	struct inode *inode;
 	struct inode *lower_inode;
 	struct path lower_path;
-	struct dentry *parent;
-
-	parent = dget_parent(dentry);
-	if(!check_caller_access_to_name(parent->d_inode, dentry->d_name.name)) {
-		printk(KERN_INFO "%s: need to check the caller's gid in packages.list\n"
-						 "  dentry: %s, task:%s\n",
-						 __func__, dentry->d_name.name, current->comm);
-		dput(parent);
-		return -EACCES;
+	
+	SDFS_DBG("dentry='%s' parent='%s' \n",dentry->d_name.name,dentry->d_parent->d_name.name);
+	if (!check_caller_access_to_node(dentry, R_OK, false)) {
+		   return -EACCES;
 	}
-	dput(parent);
 
 	inode = dentry->d_inode;
 
@@ -641,10 +675,10 @@ static int sdcardfs_getattr(struct vfsmount *mnt, struct dentry *dentry,
 	lower_dentry = lower_path.dentry;
 	lower_inode = sdcardfs_lower_inode(inode);
 
-
-	sdcardfs_copy_and_fix_attrs(inode, lower_inode);
+	fsstack_copy_attr_all(inode, lower_inode);
 	fsstack_copy_inode_size(inode, lower_inode);
-
+	fix_fat_permission(inode);
+	derive_permissions_locked(dentry);    
 
 	generic_fillattr(inode, stat);
 	sdcardfs_put_lower_path(dentry, &lower_path);
@@ -659,9 +693,14 @@ static int sdcardfs_setattr(struct dentry *dentry, struct iattr *ia)
 	struct inode *lower_inode;
 	struct path lower_path;
 	struct iattr lower_ia;
-	struct dentry *parent;
+	bool has_rw;
 
+	SDFS_DBG("dentry='%s' parent='%s' \n",dentry->d_name.name,dentry->d_parent->d_name.name);
 	inode = dentry->d_inode;
+	has_rw = get_caller_has_rw_locked(SDCARDFS_SB(inode->i_sb));
+	if (!check_caller_access_to_name(dentry, W_OK, has_rw)) {
+	 	return -EACCES;
+	}
 
 	/*
 	 * Check if user has permission to change inode.  We don't check if
@@ -669,16 +708,6 @@ static int sdcardfs_setattr(struct dentry *dentry, struct iattr *ia)
 	 * calling notify_change on the lower inode.
 	 */
 	err = inode_change_ok(inode, ia);
-
-	/* no vfs_XXX operations required, cred overriding will be skipped. wj*/
-	if (!err) {
-		/* check the Android group ID */
-		parent = dget_parent(dentry);
-		if(!check_caller_access_to_name(parent->d_inode, &dentry->d_name))
-			err = -EACCES;
-		dput(parent);
-	}
-
 	if (err)
 		goto out_err;
 
@@ -686,12 +715,20 @@ static int sdcardfs_setattr(struct dentry *dentry, struct iattr *ia)
 	lower_dentry = lower_path.dentry;
 	lower_inode = sdcardfs_lower_inode(inode);
 
+
+	/* fix warpfs file owner and permission. cannot change them. */ 
+	ia->ia_uid = AID_ROOT; 
+	ia->ia_gid = AID_SDCARD_R; 
+	fix_mode(ia->ia_mode); 
+
 	/* prepare our own lower struct iattr (with the lower file) */
 	memcpy(&lower_ia, ia, sizeof(lower_ia));
 	if (ia->ia_valid & ATTR_FILE)
 		lower_ia.ia_file = sdcardfs_lower_file(ia->ia_file);
 
-	lower_ia.ia_valid &= ~(ATTR_UID | ATTR_GID | ATTR_MODE);
+	lower_ia.ia_uid = AID_MEDIA_RW;
+	lower_ia.ia_gid = AID_MEDIA_RW;
+	fix_mode(lower_ia.ia_mode); 
 
 	/*
 	 * If shrinking, first truncate upper level to cancel writing dirty
@@ -701,18 +738,17 @@ static int sdcardfs_setattr(struct dentry *dentry, struct iattr *ia)
 	 * afterwards in the other cases: we fsstack_copy_inode_size from
 	 * the lower level.
 	 */
-	if (current->mm)
-		down_write(&current->mm->mmap_sem);
+	down_write(&current->mm->mmap_sem);
 	if (ia->ia_valid & ATTR_SIZE) {
 		err = inode_newsize_ok(inode, ia->ia_size);
 		if (err) {
-			if (current->mm)
-				up_write(&current->mm->mmap_sem);
+			up_write(&current->mm->mmap_sem);
 			goto out;
 		}
 		truncate_setsize(inode, ia->ia_size);
 	}
 
+	/* for FAT emulation */
 	/*
 	 * mode change is for clearing setuid/setgid bits. Allow lower fs
 	 * to interpret this in its own way.
@@ -729,14 +765,16 @@ static int sdcardfs_setattr(struct dentry *dentry, struct iattr *ia)
 	mutex_lock(&lower_dentry->d_inode->i_mutex);
 	err = notify_change(lower_dentry, &lower_ia); /* note: lower_ia */
 	mutex_unlock(&lower_dentry->d_inode->i_mutex);
-	if (current->mm)
-		up_write(&current->mm->mmap_sem);
+	up_write(&current->mm->mmap_sem);
 	if (err)
 		goto out;
 
-	/* get attributes from the lower inode and update derived permissions */
-	sdcardfs_copy_and_fix_attrs(inode, lower_inode);
+	/* get attributes from the lower inode */
+	fsstack_copy_attr_all(inode, lower_inode);
+	fix_fat_permission(inode); 
+	derive_permissions_locked(dentry);	  
 
+	
 	/*
 	 * Not running fsstack_copy_inode_size(inode, lower_inode), because
 	 * VFS should update our inode size, and notify_change on
@@ -749,93 +787,41 @@ out_err:
 	return err;
 }
 
-static int sdcardfs_fillattr(struct vfsmount *mnt, struct inode *inode, struct kstat *stat)
-{
-	struct sdcardfs_inode_info *info = SDCARDFS_I(inode);
-	struct inode *top = grab_top(info);
-	if (!top)
-		return -EINVAL;
-
-	stat->dev = inode->i_sb->s_dev;
-	stat->ino = inode->i_ino;
-	stat->mode = (inode->i_mode  & S_IFMT) | get_mode(mnt, SDCARDFS_I(top));
-	stat->nlink = inode->i_nlink;
-	stat->uid = make_kuid(&init_user_ns, SDCARDFS_I(top)->d_uid);
-	stat->gid = make_kgid(&init_user_ns, get_gid(mnt, SDCARDFS_I(top)));
-	stat->rdev = inode->i_rdev;
-	stat->size = i_size_read(inode);
-	stat->atime = inode->i_atime;
-	stat->mtime = inode->i_mtime;
-	stat->ctime = inode->i_ctime;
-	stat->blksize = (1 << inode->i_blkbits);
-	stat->blocks = inode->i_blocks;
-	release_top(info);
-	return 0;
-}
-
-static int sdcardfs_getattr(struct vfsmount *mnt, struct dentry *dentry,
-		 struct kstat *stat)
-{
-	struct kstat lower_stat;
-	struct path lower_path;
-	struct dentry *parent;
-	int err;
-
-	parent = dget_parent(dentry);
-	if(!check_caller_access_to_name(parent->d_inode, &dentry->d_name)) {
-		dput(parent);
-		return -EACCES;
-	}
-	dput(parent);
-
-	sdcardfs_get_lower_path(dentry, &lower_path);
-	err = vfs_getattr(&lower_path, &lower_stat);
-	if (err)
-		goto out;
-	sdcardfs_copy_and_fix_attrs(dentry->d_inode,
-			      lower_path.dentry->d_inode);
-	err = sdcardfs_fillattr(mnt, dentry->d_inode, stat);
-	stat->blocks = lower_stat.blocks;
-out:
-	sdcardfs_put_lower_path(dentry, &lower_path);
-	return err;
-}
-
 const struct inode_operations sdcardfs_symlink_iops = {
 	.permission	= sdcardfs_permission,
 	.setattr	= sdcardfs_setattr,
-	/* XXX Following operations are implemented,
+	/* XXX Following operations are implemented, 
 	 *     but FUSE(sdcard) or FAT does not support them
-	 *     These methods are *NOT* perfectly tested.
-	.readlink	= sdcardfs_readlink,
-	.follow_link	= sdcardfs_follow_link,
-	.put_link	= sdcardfs_put_link,
+	 *     These methods are *NOT* perfectly tested. 
+	.readlink	= sdcardfs_readlink, 
+	.follow_link	= sdcardfs_follow_link, 
+	.put_link	= sdcardfs_put_link, 
 	 */
 };
 
 const struct inode_operations sdcardfs_dir_iops = {
 	.create		= sdcardfs_create,
 	.lookup		= sdcardfs_lookup,
-#if 0
 	.permission	= sdcardfs_permission,
-#endif
 	.unlink		= sdcardfs_unlink,
 	.mkdir		= sdcardfs_mkdir,
 	.rmdir		= sdcardfs_rmdir,
 	.rename		= sdcardfs_rename,
 	.setattr	= sdcardfs_setattr,
 	.getattr	= sdcardfs_getattr,
-	/* XXX Following operations are implemented,
+	/* XXX Following operations are implemented, 
 	 *     but FUSE(sdcard) or FAT does not support them
-	 *     These methods are *NOT* perfectly tested.
-	.symlink	= sdcardfs_symlink,
-	.link		= sdcardfs_link,
-	.mknod		= sdcardfs_mknod,
+	 *     These methods are *NOT* perfectly tested. 
+	.symlink	= sdcardfs_symlink, 
+	.link		= sdcardfs_link, 
+	.mknod		= sdcardfs_mknod, 
 	 */
 };
 
 const struct inode_operations sdcardfs_main_iops = {
-	.permission	= sdcardfs_permission,
-	.setattr	= sdcardfs_setattr,
+	.permission	= sdcardfs_permission, 
+	.setattr	= sdcardfs_setattr, 
 	.getattr	= sdcardfs_getattr,
 };
+
+

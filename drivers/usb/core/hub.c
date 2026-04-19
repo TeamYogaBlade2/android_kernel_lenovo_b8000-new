@@ -31,18 +31,18 @@
 
 #include "usb.h"
 
+#ifdef CONFIG_USB_DEBUG
+#ifndef DEBUG
+#define DEBUG
+#endif
+#endif
+
 /* if we are in debug mode, always announce new devices */
 #ifdef DEBUG
 #ifndef CONFIG_USB_ANNOUNCE_NEW_DEVICES
 #define CONFIG_USB_ANNOUNCE_NEW_DEVICES
 #endif
 #endif
-
-struct usb_port {
-	struct usb_device *child;
-	struct device dev;
-	struct dev_state *port_owner;
-};
 
 struct usb_hub {
 	struct device		*intfdev;	/* the "interface" device */
@@ -164,6 +164,891 @@ EXPORT_SYMBOL_GPL(ehci_cf_port_reset_rwsem);
 
 static int usb_reset_and_verify_device(struct usb_device *udev);
 
+#define usb_sndaddr0pipe()	(PIPE_CONTROL << 30)
+#define usb_rcvaddr0pipe()	((PIPE_CONTROL << 30) | USB_DIR_IN)
+
+//#define ORG_SUSPEND_RESUME_TEST
+#ifdef ORG_SUSPEND_RESUME_TEST
+#include <linux/proc_fs.h>
+#include <linux/uaccess.h>
+#endif
+
+#ifdef MTK_ICUSB_SUPPORT
+
+#define DEBUG
+#include <linux/proc_fs.h>
+#include <linux/uaccess.h>
+#include <net/sock.h> 
+#include <net/netlink.h> 
+#include <linux/skbuff.h>
+
+static struct sock *netlink_sock;
+static u_int g_pid;
+static struct usb_hub *gt_rootHub = NULL;
+static struct usb_device *g_sim_dev = NULL;
+static struct IC_USB_CMD ic_cmd;
+unsigned int g_ic_usb_status;
+
+void musbfsh_start_session();
+void musbfsh_start_session_pure(void );
+void musbfsh_stop_session();
+void musbfsh_init_phy_by_voltage(enum PHY_VOLTAGE_TYPE);
+void usb11_phy_set_test(void);
+void usb11_phy_33V_bias_control(int enable);
+void mt65xx_usb11_phy_poweron_volt_30(void);
+enum PHY_VOLTAGE_TYPE get_usb11_phy_voltage(void);
+void mt65xx_usb11_mac_reset_and_phy_stress_set(void);
+void musbfsh_root_disc_procedure(void);
+int is_usb11_enabled(void);
+void mt65xx_usb11_suspend_resume_test(void);
+void mt65xx_usb20_suspend_resume_test(void);
+void create_ic_tmp_entry(void);
+
+
+extern struct my_attr power_resume_time_neogo_attr;
+extern struct my_attr skip_session_req_attr;
+extern struct my_attr skip_enable_session_attr;
+extern struct my_attr skip_mac_init_attr;
+extern struct my_attr resistor_control_attr;
+extern struct my_attr hw_dbg_attr;
+extern struct my_attr skip_port_pm_attr;
+
+static struct my_attr my_attr_test = {
+	.attr.name = "my_attr_test",
+	.attr.mode = 0644,
+	.value = 1
+};
+
+
+static struct attribute *myattr[] = {
+	&my_attr_test,
+	&power_resume_time_neogo_attr,
+	&skip_session_req_attr,
+	&skip_enable_session_attr,
+	&skip_mac_init_attr,
+	&resistor_control_attr,
+	&hw_dbg_attr,
+	&skip_port_pm_attr,
+	NULL
+};
+
+static ssize_t default_show(struct kobject *kobj, struct attribute *attr,
+		char *buf)
+{
+	struct my_attr *a = container_of(attr, struct my_attr, attr);
+	return scnprintf(buf, PAGE_SIZE, "%d\n", a->value);
+}
+
+static ssize_t default_store(struct kobject *kobj, struct attribute *attr,
+		const char *buf, size_t len)
+{
+	struct my_attr *a = container_of(attr, struct my_attr, attr);
+	sscanf(buf, "%d", &a->value);
+	return sizeof(int);
+}
+
+static struct sysfs_ops myops = {
+	.show = default_show,
+	.store = default_store,
+};
+
+static struct kobj_type mytype = {
+	.sysfs_ops = &myops,
+	.default_attrs = myattr,
+};
+
+struct kobject *mykobj;
+void create_icusb_sysfs_attr(void)
+{
+	int err = -1;
+	mykobj = kzalloc(sizeof(*mykobj), GFP_KERNEL);
+	if (mykobj) {
+		MYDBG("");
+		kobject_init(mykobj, &mytype);
+		if (kobject_add(mykobj, NULL, "%s", "icusb_attr")) {
+			err = -1;
+			MYDBG("Sysfs creation failed\n");
+			kobject_put(mykobj);
+			mykobj = NULL;
+		}
+		err = 0;
+	}
+	return err;
+
+}
+
+
+void my_attr_test_procedure(void)
+{
+	if(my_attr_test.value)
+	{
+		MYDBG("my_attr_test.value != 0 \n");
+	}
+	else
+	{
+		MYDBG("my_attr_test.value == 0 \n");
+	}
+}
+
+char *get_root_hub_udev(void)
+{
+	if(gt_rootHub)
+	{
+		MYDBG("");
+		return (char *)(gt_rootHub->hdev);
+	}
+	else
+	{
+		MYDBG("");
+		return NULL;
+	}
+}
+
+char *get_usb_sim_udev(void)
+{
+	return (char *)(g_sim_dev);
+}
+
+void usb11_wait_disconnect_done(int value)
+{
+	if(is_usb11_enabled())
+	{
+		while(1)
+		{
+			unsigned int ic_usb_status = g_ic_usb_status;
+			MYDBG("ic_usb_status : %x\n", ic_usb_status);
+			ic_usb_status &= (USB_PORT1_STS_MSK << USB_PORT1_STS_SHIFT);
+			MYDBG("ic_usb_status : %x\n", ic_usb_status);
+
+			if(ic_usb_status == (USB_PORT1_DISCONNECT_DONE << USB_PORT1_STS_SHIFT))
+			{
+				MYDBG("USB_PORT1_DISCONNECT_DONE\n");
+				break;
+			}
+
+			if(ic_usb_status == (USB_PORT1_DISCONNECTING << USB_PORT1_STS_SHIFT))
+			{
+				MYDBG("USB_PORT1_DISCONNECTING\n");
+			}
+
+			msleep(10);
+		}
+	}
+	else
+	{
+		MYDBG("usb11 is not enabled, skip usb11_wait_disconnect_done()\n");
+	}
+
+}
+
+int check_usb11_sts_disconnect_done(void)
+{
+	unsigned int ic_usb_status = g_ic_usb_status;
+	MYDBG("ic_usb_status : %x\n", ic_usb_status);
+	ic_usb_status &= (USB_PORT1_STS_MSK << USB_PORT1_STS_SHIFT);
+	MYDBG("ic_usb_status : %x\n", ic_usb_status);
+
+	if(ic_usb_status == (USB_PORT1_DISCONNECT_DONE << USB_PORT1_STS_SHIFT))
+	{
+		MYDBG("USB_PORT1_DISCONNECT_DONE got\n");
+		return 1;
+	}
+	else
+	{
+		return 0;
+	}
+
+}
+void set_usb11_sts_connect(void)
+{
+	MYDBG("...................");
+	g_ic_usb_status &= ~(USB_PORT1_STS_MSK << USB_PORT1_STS_SHIFT);
+	g_ic_usb_status |= ((USB_PORT1_CONNECT) << USB_PORT1_STS_SHIFT);
+}
+
+void set_usb11_sts_disconnecting(void)
+{
+	MYDBG("...................");
+	g_ic_usb_status &= ~(USB_PORT1_STS_MSK << USB_PORT1_STS_SHIFT);
+	g_ic_usb_status |= ((USB_PORT1_DISCONNECTING) << USB_PORT1_STS_SHIFT);
+}
+
+void set_usb11_sts_disconnect_done(void)
+{
+	MYDBG("...................");
+	g_ic_usb_status &= ~(USB_PORT1_STS_MSK << USB_PORT1_STS_SHIFT);
+	g_ic_usb_status |= ((USB_PORT1_DISCONNECT_DONE) << USB_PORT1_STS_SHIFT);
+}
+
+void set_usb11_data_of_interface_power_request(short data)
+{
+	MYDBG("...................");
+	g_ic_usb_status |= ((data) << PREFER_VOL_CLASS_SHIFT);
+}
+
+void reset_usb11_phy_power_negotiation_status(void)
+{
+	MYDBG("...................");
+
+	g_ic_usb_status &= ~(PREFER_VOL_STS_MSK << PREFER_VOL_STS_SHIFT);
+	g_ic_usb_status |= ((PREFER_VOL_NOT_INITED) << PREFER_VOL_STS_SHIFT);
+
+}
+
+void set_usb11_phy_power_negotiation_fail(void)
+{
+	MYDBG("...................");
+
+	g_ic_usb_status &= ~(PREFER_VOL_STS_MSK << PREFER_VOL_STS_SHIFT);
+	g_ic_usb_status |= ((PREFER_VOL_PWR_NEG_FAIL) << PREFER_VOL_STS_SHIFT);
+
+}
+
+void set_usb11_phy_power_negotiation_ok(void)
+{
+	MYDBG("...................");
+
+	g_ic_usb_status &= ~(PREFER_VOL_STS_MSK << PREFER_VOL_STS_SHIFT);
+	g_ic_usb_status |= ((PREFER_VOL_PWR_NEG_OK) << PREFER_VOL_STS_SHIFT);
+
+}
+
+
+void usb11_phy_prefer_3v_status_check(void)
+{
+	unsigned int ic_usb_status = g_ic_usb_status;
+	MYDBG("ic_usb_status : %x\n", ic_usb_status);
+	ic_usb_status &= (PREFER_VOL_STS_MSK << PREFER_VOL_STS_SHIFT);
+	MYDBG("ic_usb_status : %x\n", ic_usb_status);
+
+#if 0
+	if(ic_usb_status == (PREFER_VOL_NOT_INITED << PREFER_VOL_STS_SHIFT))
+	{
+		MYDBG("PREFER_VOL_NOT_INITED\n");
+	}
+	if(ic_usb_status == (PREFER_VOL_33_NEGATIVE << PREFER_VOL_STS_SHIFT))
+	{
+		MYDBG("PREFER_VOL_33_NEGATIVE\n");
+	}
+	if(ic_usb_status == (PREFER_VOL_33_POSITIVE << PREFER_VOL_STS_SHIFT))
+	{
+		MYDBG("PREFER_VOL_33_POSITIVE\n");
+	}
+	if(ic_usb_status == (PREFER_VOL_GET_FAIL << PREFER_VOL_STS_SHIFT))
+	{
+		MYDBG("PREFER_VOL_GET_FAIL\n");
+	}
+#endif
+}
+
+
+
+int sprintf1(char * buf, const char *fmt, ...)
+{
+	va_list args;
+	int i;
+
+	va_start(args, fmt);
+	i=vsprintf(buf,fmt,args);
+	va_end(args);
+	return i;
+}
+
+static void udp_reply(int pid,int seq,void *payload) 
+{ 
+	struct sk_buff *skb;
+	struct nlmsghdr *nlh;
+	int size=strlen(payload)+1;
+	int len = NLMSG_SPACE(size);
+	void *data;
+	int ret;
+	 
+	skb = alloc_skb(len, GFP_ATOMIC);
+	if (!skb) 
+		return;
+	nlh= NLMSG_PUT(skb, pid, seq, 0, size);
+	nlh->nlmsg_flags = 0;
+	data=NLMSG_DATA(nlh);
+	memcpy(data, payload, size);
+	NETLINK_CB(skb).pid = 0; /* from kernel */ 
+	NETLINK_CB(skb).dst_group = 0; /* unicast */ 
+	ret=netlink_unicast(netlink_sock, skb, pid, MSG_DONTWAIT);
+	if (ret <0) 
+	{ 
+		MYDBG("send failed\n");
+	}
+	return;	
+	 
+nlmsg_failure: /* Used by NLMSG_PUT */ 
+	if (skb) 
+		kfree_skb(skb);
+} 
+
+/* Receive messages from netlink socket. */
+static void udp_receive(struct sk_buff *skb) 
+{ 
+	MYDBG("");
+	u_int uid, pid, seq, sid;
+	void *data;
+	struct nlmsghdr *nlh;
+	 
+	nlh = (struct nlmsghdr *)skb->data;
+
+	/* global here */
+	g_pid = NETLINK_CREDS(skb)->pid;
+	uid = NETLINK_CREDS(skb)->uid;
+	seq = nlh->nlmsg_seq;
+	data = NLMSG_DATA(nlh);
+	MYDBG("recv skb from user space uid:%d pid:%d seq:%d,sid:%d\n",uid,g_pid,seq,sid);
+	MYDBG("data is :%s\n",(char *)data);
+
+
+	char reply_data[16];
+	sprintf(reply_data, "%d", g_pid);
+	udp_reply(g_pid, 0, reply_data); 
+} 
+
+
+
+void dump_data(char *buf, int len)
+{
+	int i;
+	for(i =0 ; i< len ; i++)
+	{
+		MYDBG("data[%d]: %x\n", i, buf[i]);
+	}
+
+}
+
+
+int usb11_init_phy_by_voltage(enum PHY_VOLTAGE_TYPE phy_volt)
+{
+	musbfsh_init_phy_by_voltage(phy_volt);
+	return 0;
+}
+
+int usb11_session_control(enum SESSION_CONTROL_ACTION action)
+{
+
+	if(action == START_SESSION)
+		musbfsh_start_session();
+	else if(action == STOP_SESSION) 
+	{
+		//musbfsh_stop_session();
+		if(!is_usb11_enabled())		
+		{
+			mt65xx_usb11_mac_reset_and_phy_stress_set();
+		}
+		else
+		{
+			MYDBG("usb11 has been enabled, skip mt65xx_usb11_mac_reset_and_phy_stress_set()\n");
+		}
+	}
+	else
+		MYDBG("unknown action\n");
+
+
+	return 0;
+}
+
+
+static ssize_t musbfsh_ic_usb_cmd_proc_status_read(char *buffer, char **buffer_location, off_t offset, int buffer_length, int *eof, void *data)
+{
+	int ret, len;
+	MYDBG("");
+
+	memcpy(buffer, &g_ic_usb_status, sizeof(g_ic_usb_status));
+
+	len = sizeof(g_ic_usb_status);
+	return len;
+}
+
+static ssize_t musbfsh_ic_usb_cmd_proc_entry(struct file *file, const char *buf, unsigned long len, void *data)
+{
+	int ret = copy_from_user((char *)&ic_cmd, buf, len);
+	struct timeval tv_begin, tv_end;
+	struct usb_device *udev;
+	int result; 
+
+
+	do_gettimeofday(&tv_begin);
+
+	MYDBG("==================>>>, len : %d, ret : %d\n", len, ret);
+
+	if (ret < 0)
+		return -1;
+
+	udev = gt_rootHub->hdev;
+	usb_lock_device(udev);
+
+	result = usb_autoresume_device(udev);
+	if (result < 0) {
+		MYDBG("can't autoresume, result : %d\n", result);
+		usb_autosuspend_device(udev);
+		goto auto_resume_fail;
+	}
+	else
+	{
+		MYDBG("autoresume !!!, result : %d\n", result);
+	}
+
+	MYDBG("type : %x, length : %x, data[0] : %x\n", ic_cmd.type, ic_cmd.length, ic_cmd.data[0]);
+	switch(ic_cmd.type)
+	{
+		case USB11_SESSION_CONTROL:
+			MYDBG("");
+			usb11_session_control(ic_cmd.data[0]);
+			break;
+		case USB11_INIT_PHY_BY_VOLTAGE:
+			MYDBG("");
+			usb11_init_phy_by_voltage(ic_cmd.data[0]);
+			break;
+		case USB11_WAIT_DISCONNECT_DONE:
+			MYDBG("");
+			usb11_wait_disconnect_done(ic_cmd.data[0]);
+			break;
+
+		/*--- special purpose ---*/
+		case 's':
+			MYDBG("create sysfs\n");
+			create_icusb_sysfs_attr();
+			break;
+		case 't':
+			MYDBG("create tmp proc\n");
+			create_ic_tmp_entry();		
+			break;
+		default:
+			MYDBG("maybe u forget to add break\n");
+			usb11_phy_set_test();
+			break;
+	}
+
+auto_resume_fail:
+	usb_autosuspend_device(udev);
+	usb_unlock_device(udev);
+	
+	do_gettimeofday(&tv_end);
+	MYDBG("time spent, sec : %d, usec : %d, <<<===================\n", (tv_end.tv_sec - tv_begin.tv_sec), (tv_end.tv_usec - tv_begin.tv_usec));
+
+	return len;
+}
+
+
+void ic_usb_test_device_ep0(char action)
+{
+	MYDBG("action : %c\n", action);
+
+	int ret;
+	char data_buf[256];
+
+	int result = usb_autoresume_device(g_sim_dev);
+	if (result < 0) {
+		MYDBG("can't autoresume, result : %d\n", result);
+		return -2;
+	}
+	else
+	{
+		MYDBG("autoresume ok, result : %d\n", result);
+	}
+
+	int i = 0;
+#define TEST_CNT 100000
+	switch (action)
+	{
+		case '1':
+			ret = usb_control_msg(g_sim_dev, usb_rcvctrlpipe(g_sim_dev, 0),
+					USB_REQ_GET_DESCRIPTOR, 
+					USB_DIR_IN, 
+					USB_DT_DEVICE << 8, 
+					0,
+					data_buf,
+					64, 
+					USB_CTRL_GET_TIMEOUT);
+			break;
+		case '2':
+			while(i++ < TEST_CNT)
+			{
+				ret = usb_control_msg(g_sim_dev, usb_rcvctrlpipe(g_sim_dev, 0),
+						USB_REQ_GET_DESCRIPTOR, 
+						USB_DIR_IN, 
+						USB_DT_DEVICE << 8, 
+						0,
+						data_buf,
+						64, 
+						USB_CTRL_GET_TIMEOUT);
+				if (ret < 0) {
+					MYDBG("test ep fail, ret : %d\n", ret);
+				}
+				else
+				{
+					MYDBG("test ep0 ok, ret : %d\n", ret);
+					dump_data(data_buf, ret);
+				}
+			}
+			break;
+		default:
+			break;
+				
+	}
+
+
+	if (ret < 0) {
+		MYDBG("test ep fail, ret : %d\n", ret);
+	}
+	else
+	{
+		MYDBG("test ep0 ok, ret : %d\n", ret);
+		dump_data(data_buf, ret);
+	}
+	usb_autosuspend_device(g_sim_dev);
+
+}
+void ic_usb_test_hub_ep0(void)
+{
+	int ret;
+	char data_buf[256];
+	struct usb_device *udev;
+
+	udev = gt_rootHub->hdev;
+	ret = usb_control_msg(udev, usb_rcvctrlpipe(udev, 0),
+			USB_REQ_GET_DESCRIPTOR, 
+			USB_DIR_IN, 
+			USB_DT_DEVICE << 8, 
+			0,
+			data_buf,
+			64, 
+			USB_CTRL_GET_TIMEOUT);
+
+	if (ret < 0) {
+		MYDBG("test ep fail, ret : %d\n", ret);
+	}
+	else
+	{
+		MYDBG("test ep ok, ret : %d\n", ret);
+		dump_data(data_buf, ret);
+	}
+
+}
+static ssize_t musbfsh_ic_tmp_proc_entry(struct file *file, const char *buf, unsigned long len, void *data)
+{
+	char cmd[64];
+
+	int ret = copy_from_user((char *)&cmd, buf, len);
+
+	if (ret < 0)
+		return -1;
+	
+
+	struct usb_device *udev;
+	udev = gt_rootHub->hdev;
+
+	usb_lock_device(udev);
+	int result = usb_autoresume_device(udev);
+	if (result < 0) {
+		MYDBG("can't autoresume, result : %d\n", result);
+		usb_autosuspend_device(udev);
+		return -2;
+	}
+	else
+		MYDBG("autoresume !!!, result : %d\n", result);
+	
+	/* apply action here */
+	if(cmd[0] == '0')
+	{
+		MYDBG("");
+		musbfsh_start_session_pure();
+	}
+	else if(cmd[0] == '1')
+	{
+		MYDBG("");
+		mt65xx_usb11_phy_poweron_volt_30();
+	}
+	else if(cmd[0] == '2')
+	{
+		MYDBG("");
+		ic_usb_test_hub_ep0();
+	}
+	else if(cmd[0] == '3')
+	{
+		MYDBG("");
+		ic_usb_test_device_ep0(cmd[1]);
+	}
+	else if(cmd[0] == '4')
+	{
+		MYDBG("");
+		char payload[1024];
+		udp_reply(g_pid, 0, "HELLO, SS7_IC_USB!!!"); 
+	}
+	else if(cmd[0] == '5')
+	{
+		MYDBG("");
+	}
+	else if(cmd[0] == '6')
+	{
+		MYDBG("");
+		mt65xx_usb11_mac_reset_and_phy_stress_set();
+	}
+	else if(cmd[0] == '7')
+	{
+		MYDBG("");
+		set_usb11_phy_power_negotiation_ok() ;
+
+	}
+	else if(cmd[0] == '8')
+	{
+		MYDBG("");
+		set_usb11_phy_power_negotiation_fail() ;
+	}
+	else if(cmd[0] == '9')
+	{
+		MYDBG("");
+		reset_usb11_phy_power_negotiation_status();
+	}
+	else if(cmd[0] == 'a')
+	{
+		MYDBG("");
+		usb11_phy_prefer_3v_status_check();
+	}
+	else if(cmd[0] == 'b')
+	{
+		MYDBG("");
+		musbfsh_root_disc_procedure();
+	}
+	else if(cmd[0] == 'c')
+	{
+		MYDBG("");
+		set_usb11_sts_disconnecting();
+
+	}
+	else if(cmd[0] == 'd')
+	{
+		MYDBG("");
+		set_usb11_sts_disconnect_done();
+	}
+	else if(cmd[0] == 'e')
+	{
+		MYDBG("");
+		usb11_wait_disconnect_done(0);
+	}
+	else if(cmd[0] == 'f')
+	{
+		MYDBG("g_sim_dev :%x, gt_rootHub->hdev : %x\n", g_sim_dev, gt_rootHub->hdev);
+	}
+	else if(cmd[0] == 'g')
+	{
+		mt65xx_usb11_suspend_resume_test();
+	}
+	else if(cmd[0] == 'h')
+	{
+		mt65xx_usb20_suspend_resume_test();
+	}
+	else if(cmd[0] == 'i')
+	{
+		create_icusb_sysfs_attr();
+	}
+	
+	if(cmd[0] == 'z')
+	{
+		my_attr_test_procedure();
+	}
+
+
+	usb_autosuspend_device(udev);
+	usb_unlock_device(udev);
+
+
+	MYDBG("");
+
+	return len;
+}
+
+void create_ic_usb_cmd_proc_entry(void)
+{
+	struct proc_dir_entry *prEntry;
+
+	MYDBG("");
+
+
+	prEntry = create_proc_entry("IC_USB_CMD_ENTRY", 0660, 0);
+	if (prEntry)
+	{
+		prEntry->write_proc = musbfsh_ic_usb_cmd_proc_entry;
+		prEntry->read_proc = musbfsh_ic_usb_cmd_proc_status_read;
+		MYDBG("add /proc/IC_USB_CMD_ENTRY ok\n");
+	}
+	else
+	{
+		MYDBG("add /proc/IC_USB_CMD_ENTRY fail\n");
+	}
+}
+
+void create_ic_tmp_entry(void)
+{
+	struct proc_dir_entry *prEntry;
+
+	MYDBG("");
+
+	prEntry = create_proc_entry("IC_TMP_ENTRY", 0660, 0);
+	if (prEntry)
+	{
+		prEntry->write_proc = musbfsh_ic_tmp_proc_entry;
+		MYDBG("add /proc/IC_TMP_ENTRY ok\n");
+	}
+	else
+	{
+		MYDBG("add /proc/IC_TMP_ENTRY fail\n");
+	}
+}
+
+#endif
+
+#ifdef ORG_SUSPEND_RESUME_TEST
+static struct usb_hub *gt_rootHub = NULL;
+static struct usb_device *g_sim_dev = NULL;
+void mt65xx_usb11_suspend_resume_test(void);
+void mt65xx_usb20_suspend_resume_test(void);
+void dump_data(char *buf, int len)
+{
+	int i;
+	for(i =0 ; i< len ; i++)
+	{
+		MYDBG("data[%d]: %x\n", i, buf[i]);
+	}
+
+}
+void ic_usb_test_device_ep0(char action)
+{
+	MYDBG("action : %c\n", action);
+
+	int ret;
+	char data_buf[256];
+
+	int result = usb_autoresume_device(g_sim_dev);
+	if (result < 0) {
+		MYDBG("can't autoresume, result : %d\n", result);
+		return -2;
+	}
+	else
+	{
+		MYDBG("autoresume ok, result : %d\n", result);
+	}
+
+	int i = 0;
+#define TEST_CNT 100000
+	switch (action)
+	{
+		case '1':
+			ret = usb_control_msg(g_sim_dev, usb_rcvctrlpipe(g_sim_dev, 0),
+					USB_REQ_GET_DESCRIPTOR, 
+					USB_DIR_IN, 
+					USB_DT_DEVICE << 8, 
+					0,
+					data_buf,
+					64, 
+					USB_CTRL_GET_TIMEOUT);
+			break;
+		case '2':
+			while(i++ < TEST_CNT)
+			{
+				ret = usb_control_msg(g_sim_dev, usb_rcvctrlpipe(g_sim_dev, 0),
+						USB_REQ_GET_DESCRIPTOR, 
+						USB_DIR_IN, 
+						USB_DT_DEVICE << 8, 
+						0,
+						data_buf,
+						64, 
+						USB_CTRL_GET_TIMEOUT);
+				if (ret < 0) {
+					MYDBG("test ep fail, ret : %d\n", ret);
+				}
+				else
+				{
+					MYDBG("test ep0 ok, ret : %d\n", ret);
+					dump_data(data_buf, ret);
+				}
+			}
+			break;
+		default:
+			break;
+				
+	}
+
+
+	if (ret < 0) {
+		MYDBG("test ep fail, ret : %d\n", ret);
+	}
+	else
+	{
+		MYDBG("test ep0 ok, ret : %d\n", ret);
+		dump_data(data_buf, ret);
+	}
+	usb_autosuspend_device(g_sim_dev);
+
+}
+static ssize_t musbfsh_ic_tmp_proc_entry(struct file *file, const char *buf, unsigned long len, void *data)
+{
+	char cmd[64];
+
+	int ret = copy_from_user((char *)&cmd, buf, len);
+
+	if (ret < 0)
+		return -1;
+	
+
+	struct usb_device *udev;
+	udev = gt_rootHub->hdev;
+
+	usb_lock_device(udev);
+	int result = usb_autoresume_device(udev);
+	if (result < 0) {
+		MYDBG("can't autoresume, result : %d\n", result);
+		usb_autosuspend_device(udev);
+		return -2;
+	}
+	else
+		MYDBG("autoresume !!!, result : %d\n", result);
+	
+	if(cmd[0] == 'g')
+	{
+		mt65xx_usb11_suspend_resume_test();
+	}
+	else if(cmd[0] == 'h')
+	{
+		mt65xx_usb20_suspend_resume_test();
+	}
+	else if(cmd[0] == '3')
+	{
+		MYDBG("");
+		ic_usb_test_device_ep0(cmd[1]);
+	}
+
+	usb_autosuspend_device(udev);
+	usb_unlock_device(udev);
+
+
+	MYDBG("");
+
+	return len;
+}
+void create_ic_tmp_entry(void)
+{
+	struct proc_dir_entry *prEntry;
+
+	MYDBG("");
+
+	prEntry = create_proc_entry("IC_TMP_ENTRY", 0660, 0);
+	if (prEntry)
+	{
+		prEntry->write_proc = musbfsh_ic_tmp_proc_entry;
+		MYDBG("add /proc/IC_TMP_ENTRY ok\n");
+	}
+	else
+	{
+		MYDBG("add /proc/IC_TMP_ENTRY fail\n");
+	}
+}
+#endif
+
 static inline char *portspeed(struct usb_hub *hub, int portstatus)
 {
 	if (hub_is_superspeed(hub->hdev))
@@ -179,7 +1064,7 @@ static inline char *portspeed(struct usb_hub *hub, int portstatus)
 /* Note that hdev or one of its children must be locked! */
 static struct usb_hub *hdev_to_hub(struct usb_device *hdev)
 {
-	if (!hdev || !hdev->actconfig || !hdev->maxchild)
+	if (!hdev || !hdev->actconfig)
 		return NULL;
 	return usb_get_intfdata(hdev->actconfig->interface[0]);
 }
@@ -718,8 +1603,8 @@ static int hub_port_disable(struct usb_hub *hub, int port1, int set_state)
 	struct usb_device *hdev = hub->hdev;
 	int ret = 0;
 
-	if (hub->ports[port1 - 1]->child && set_state)
-		usb_set_device_state(hub->ports[port1 - 1]->child,
+	if (hdev->children[port1-1] && set_state)
+		usb_set_device_state(hdev->children[port1-1],
 				USB_STATE_NOTATTACHED);
 	if (!hub->error) {
 		if (hub_is_superspeed(hub->hdev))
@@ -880,7 +1765,7 @@ static void hub_activate(struct usb_hub *hub, enum hub_activation_type type)
 	 * which ports need attention.
 	 */
 	for (port1 = 1; port1 <= hdev->maxchild; ++port1) {
-		struct usb_device *udev = hub->ports[port1 - 1]->child;
+		struct usb_device *udev = hdev->children[port1-1];
 		u16 portstatus, portchange;
 
 		portstatus = portchange = 0;
@@ -1045,8 +1930,8 @@ static void hub_quiesce(struct usb_hub *hub, enum hub_quiescing_type type)
 	if (type != HUB_SUSPEND) {
 		/* Disconnect all the children */
 		for (i = 0; i < hdev->maxchild; ++i) {
-			if (hub->ports[i]->child)
-				usb_disconnect(&hub->ports[i]->child);
+			if (hdev->children[i])
+				usb_disconnect(&hdev->children[i]);
 		}
 	}
 
@@ -1125,9 +2010,10 @@ static int hub_configure(struct usb_hub *hub,
 	dev_info (hub_dev, "%d port%s detected\n", hdev->maxchild,
 		(hdev->maxchild == 1) ? "" : "s");
 
-	hub->ports = kzalloc(hdev->maxchild * sizeof(struct usb_port *),
-			     GFP_KERNEL);
-	if (!hub->ports) {
+	hdev->children = kzalloc(hdev->maxchild *
+				sizeof(struct usb_device *), GFP_KERNEL);
+	hub->port_owners = kzalloc(hdev->maxchild * sizeof(void *), GFP_KERNEL);
+	if (!hdev->children || !hub->port_owners) {
 		ret = -ENOMEM;
 		goto fail;
 	}
@@ -1381,7 +2267,8 @@ static void hub_disconnect(struct usb_interface *intf)
 		highspeed_hubs--;
 
 	usb_free_urb(hub->urb);
-	kfree(hub->ports);
+	kfree(hdev->children);
+	kfree(hub->port_owners);
 	kfree(hub->descriptor);
 	kfree(hub->status);
 	kfree(hub->buffer);
@@ -1443,6 +2330,29 @@ descriptor_error:
 		return -ENOMEM;
 	}
 
+#ifdef MTK_ICUSB_SUPPORT
+	static int getRootHub = 0;
+	if(!getRootHub)
+	{
+		getRootHub = 1;
+		gt_rootHub = hub;
+		
+		/* netlink sock create */
+		netlink_sock = netlink_kernel_create(&init_net, NETLINK_USERSOCK, 0,udp_receive, NULL, THIS_MODULE);
+	}
+#endif
+	
+#ifdef ORG_SUSPEND_RESUME_TEST
+	static int getRootHub = 0;
+	if(!getRootHub)
+	{
+		getRootHub = 1;
+		gt_rootHub = hub;
+		create_ic_tmp_entry();
+	}
+#endif
+
+
 	kref_init(&hub->kref);
 	INIT_LIST_HEAD(&hub->event_list);
 	hub->intfdev = &intf->dev;
@@ -1468,7 +2378,6 @@ static int
 hub_ioctl(struct usb_interface *intf, unsigned int code, void *user_data)
 {
 	struct usb_device *hdev = interface_to_usbdev (intf);
-	struct usb_hub *hub = hdev_to_hub(hdev);
 
 	/* assert ifno == 0 (part of hub spec) */
 	switch (code) {
@@ -1482,11 +2391,11 @@ hub_ioctl(struct usb_interface *intf, unsigned int code, void *user_data)
 		else {
 			info->nports = hdev->maxchild;
 			for (i = 0; i < info->nports; i++) {
-				if (hub->ports[i]->child == NULL)
+				if (hdev->children[i] == NULL)
 					info->port[i] = 0;
 				else
 					info->port[i] =
-						hub->ports[i]->child->devnum;
+						hdev->children[i]->devnum;
 			}
 		}
 		spin_unlock_irq(&device_state_lock);
@@ -1575,12 +2484,11 @@ bool usb_device_is_owned(struct usb_device *udev)
 
 static void recursively_mark_NOTATTACHED(struct usb_device *udev)
 {
-	struct usb_hub *hub = hdev_to_hub(udev);
 	int i;
 
 	for (i = 0; i < udev->maxchild; ++i) {
-		if (hub->ports[i]->child)
-			recursively_mark_NOTATTACHED(hub->ports[i]->child);
+		if (udev->children[i])
+			recursively_mark_NOTATTACHED(udev->children[i]);
 	}
 	if (udev->state == USB_STATE_SUSPENDED)
 		udev->active_duration -= jiffies;
@@ -1744,8 +2652,12 @@ static void hub_free_dev(struct usb_device *udev)
 void usb_disconnect(struct usb_device **pdev)
 {
 	struct usb_device	*udev = *pdev;
-	struct usb_hub		*hub = hdev_to_hub(udev);
 	int			i;
+#ifdef MTK_ICUSB_SUPPORT
+	struct timeval tv_begin, tv_end;
+	struct timeval tv_before, tv_after;
+	do_gettimeofday(&tv_begin);
+#endif
 
 	/* mark the device as inactive, so any further urb submissions for
 	 * this device (and any of its children) will fail immediately.
@@ -1759,8 +2671,8 @@ void usb_disconnect(struct usb_device **pdev)
 
 	/* Free up all the children before we remove this device */
 	for (i = 0; i < udev->maxchild; i++) {
-		if (hub->ports[i]->child)
-			usb_disconnect(&hub->ports[i]->child);
+		if (udev->children[i])
+			usb_disconnect(&udev->children[i]);
 	}
 
 	/* deallocate hcd/hardware state ... nuking all pending urbs and
@@ -1768,17 +2680,38 @@ void usb_disconnect(struct usb_device **pdev)
 	 * so that the hardware is now fully quiesced.
 	 */
 	dev_dbg (&udev->dev, "unregistering device\n");
+#ifdef MTK_ICUSB_SUPPORT
+	do_gettimeofday(&tv_before);
+#endif
 	usb_disable_device(udev, 0);
+#ifdef MTK_ICUSB_SUPPORT
+	do_gettimeofday(&tv_after);
+	MYDBG("usb_disable_device(), time spent, sec : %d, usec : %d\n", (tv_after.tv_sec - tv_before.tv_sec), (tv_after.tv_usec - tv_before.tv_usec));
+#endif
 	usb_hcd_synchronize_unlinks(udev);
 
+#ifdef MTK_ICUSB_SUPPORT
+	do_gettimeofday(&tv_before);
+#endif
 	usb_remove_ep_devs(&udev->ep0);
+#ifdef MTK_ICUSB_SUPPORT
+	do_gettimeofday(&tv_after);
+	MYDBG("usb_remove_ep_devs(), time spent, sec : %d, usec : %d\n", (tv_after.tv_sec - tv_before.tv_sec), (tv_after.tv_usec - tv_before.tv_usec));
+#endif
 	usb_unlock_device(udev);
 
 	/* Unregister the device.  The device driver is responsible
 	 * for de-configuring the device and invoking the remove-device
 	 * notifier chain (used by usbfs and possibly others).
 	 */
+#ifdef MTK_ICUSB_SUPPORT
+	do_gettimeofday(&tv_before);
+#endif
 	device_del(&udev->dev);
+#ifdef MTK_ICUSB_SUPPORT
+	do_gettimeofday(&tv_after);
+	MYDBG("device_del(), time spent, sec : %d, usec : %d\n", (tv_after.tv_sec - tv_before.tv_sec), (tv_after.tv_usec - tv_before.tv_usec));
+#endif
 
 	/* Free the device number and delete the parent's children[]
 	 * (or root_hub) pointer.
@@ -1793,6 +2726,14 @@ void usb_disconnect(struct usb_device **pdev)
 	hub_free_dev(udev);
 
 	put_device(&udev->dev);
+	
+#ifdef MTK_ICUSB_SUPPORT
+
+	set_usb11_sts_disconnect_done();
+
+	do_gettimeofday(&tv_end);
+	MYDBG("time spent, sec : %d, usec : %d\n", (tv_end.tv_sec - tv_begin.tv_sec), (tv_end.tv_usec - tv_begin.tv_usec));
+#endif
 }
 
 #ifdef CONFIG_USB_ANNOUNCE_NEW_DEVICES
@@ -1805,10 +2746,10 @@ static void show_string(struct usb_device *udev, char *id, char *string)
 
 static void announce_device(struct usb_device *udev)
 {
-	dev_info(&udev->dev, "New USB device found, idVendor=%04x, idProduct=%04x\n",
+	dev_notice(&udev->dev, "New USB device found, idVendor=%04x, idProduct=%04x\n",
 		le16_to_cpu(udev->descriptor.idVendor),
 		le16_to_cpu(udev->descriptor.idProduct));
-	dev_info(&udev->dev,
+	dev_notice(&udev->dev,
 		"New USB device strings: Mfr=%d, Product=%d, SerialNumber=%d\n",
 		udev->descriptor.iManufacturer,
 		udev->descriptor.iProduct,
@@ -2004,6 +2945,7 @@ int usb_new_device(struct usb_device *udev)
 		 * sysfs power/wakeup controls wakeup enabled/disabled
 		 */
 		device_init_wakeup(&udev->dev, 0);
+		MYDBG("udev :%x\n", (unsigned int)udev);
 	}
 
 	/* Tell the runtime-PM framework the device is active */
@@ -2215,7 +3157,9 @@ static int hub_port_wait_reset(struct usb_hub *hub, int port1,
 		msleep(delay);
 
 		/* read and decode port status */
+		MYDBG("");
 		ret = hub_port_status(hub, port1, &portstatus, &portchange);
+		MYDBG("");
 		if (ret < 0)
 			return ret;
 
@@ -2339,25 +3283,35 @@ static int hub_port_reset(struct usb_hub *hub, int port1,
 
 	/* Reset the port */
 	for (i = 0; i < PORT_RESET_TRIES; i++) {
+		MYDBG("");
 		status = set_port_feature(hub->hdev, port1, (warm ?
 					USB_PORT_FEAT_BH_PORT_RESET :
 					USB_PORT_FEAT_RESET));
+		MYDBG("");
 		if (status) {
+			MYDBG("");
 			dev_err(hub->intfdev,
 					"cannot %sreset port %d (err = %d)\n",
 					warm ? "warm " : "", port1, status);
 		} else {
+			MYDBG("");
 			status = hub_port_wait_reset(hub, port1, udev, delay,
 								warm);
 			if (status && status != -ENOTCONN)
+			{
+				MYDBG("");
 				dev_dbg(hub->intfdev,
 						"port_wait_reset: err = %d\n",
 						status);
+			}
 		}
 
-		/* Check for disconnect or reset */
+		MYDBG("");
+		/* return on disconnect or reset */
 		if (status == 0 || status == -ENOTCONN || status == -ENODEV) {
+			MYDBG("");
 			hub_port_finish_reset(hub, port1, udev, &status);
+			MYDBG("");
 
 			if (!hub_is_superspeed(hub->hdev))
 				goto done;
@@ -2383,12 +3337,15 @@ static int hub_port_reset(struct usb_hub *hub, int port1,
 				warm = true;
 			}
 		}
+		MYDBG("");
 
 		dev_dbg (hub->intfdev,
 			"port %d not enabled, trying %sreset again...\n",
 			port1, warm ? "warm " : "");
 		delay = HUB_LONG_RESET_TIME;
 	}
+	MYDBG("");
+
 
 	dev_err (hub->intfdev,
 		"Cannot enable port %i.  Maybe the USB cable is bad?\n",
@@ -2396,7 +3353,12 @@ static int hub_port_reset(struct usb_hub *hub, int port1,
 
 done:
 	if (!hub_is_superspeed(hub->hdev))
+	{
+		MYDBG("");
 		up_read(&ehci_cf_port_reset_rwsem);
+	}
+
+	MYDBG("");
 
 	return status;
 }
@@ -2549,6 +3511,15 @@ int usb_port_suspend(struct usb_device *udev, pm_message_t msg)
 	struct usb_hub	*hub = hdev_to_hub(udev->parent);
 	int		port1 = udev->portnum;
 	int		status;
+
+#ifdef MTK_ICUSB_SUPPORT
+	if(!is_usb11_enabled())
+	{
+		MYDBG("usb11 is not enabled");
+		return 0;
+	}
+	MYDBG("");
+#endif
 
 	/* enable remote wakeup when appropriate; this lets the device
 	 * wake up the upstream hub (including maybe the root hub).
@@ -2773,6 +3744,15 @@ int usb_port_resume(struct usb_device *udev, pm_message_t msg)
 	int		status;
 	u16		portchange, portstatus;
 
+#ifdef MTK_ICUSB_SUPPORT
+	if(!is_usb11_enabled())
+	{
+		MYDBG("usb11 is not enabled");
+		return 0;
+	}
+	MYDBG("");
+#endif
+
 	/* Skip the initial Clear-Suspend step for a remote wakeup */
 	status = hub_port_status(hub, port1, &portstatus, &portchange);
 	if (status == 0 && !port_is_suspended(hub, portstatus))
@@ -2902,7 +3882,7 @@ static int hub_suspend(struct usb_interface *intf, pm_message_t msg)
 	for (port1 = 1; port1 <= hdev->maxchild; port1++) {
 		struct usb_device	*udev;
 
-		udev = hub->ports[port1 - 1]->child;
+		udev = hdev->children [port1-1];
 		if (udev && udev->can_submit) {
 			dev_warn(&intf->dev, "port %d nyet suspended\n", port1);
 			if (PMSG_IS_AUTO(msg))
@@ -2964,459 +3944,12 @@ void usb_root_hub_lost_power(struct usb_device *rhdev)
 }
 EXPORT_SYMBOL_GPL(usb_root_hub_lost_power);
 
-static const char * const usb3_lpm_names[]  = {
-	"U0",
-	"U1",
-	"U2",
-	"U3",
-};
-
-/*
- * Send a Set SEL control transfer to the device, prior to enabling
- * device-initiated U1 or U2.  This lets the device know the exit latencies from
- * the time the device initiates a U1 or U2 exit, to the time it will receive a
- * packet from the host.
- *
- * This function will fail if the SEL or PEL values for udev are greater than
- * the maximum allowed values for the link state to be enabled.
- */
-static int usb_req_set_sel(struct usb_device *udev, enum usb3_link_state state)
-{
-	struct usb_set_sel_req *sel_values;
-	unsigned long long u1_sel;
-	unsigned long long u1_pel;
-	unsigned long long u2_sel;
-	unsigned long long u2_pel;
-	int ret;
-
-	if (udev->state != USB_STATE_CONFIGURED)
-		return 0;
-
-	/* Convert SEL and PEL stored in ns to us */
-	u1_sel = DIV_ROUND_UP(udev->u1_params.sel, 1000);
-	u1_pel = DIV_ROUND_UP(udev->u1_params.pel, 1000);
-	u2_sel = DIV_ROUND_UP(udev->u2_params.sel, 1000);
-	u2_pel = DIV_ROUND_UP(udev->u2_params.pel, 1000);
-
-	/*
-	 * Make sure that the calculated SEL and PEL values for the link
-	 * state we're enabling aren't bigger than the max SEL/PEL
-	 * value that will fit in the SET SEL control transfer.
-	 * Otherwise the device would get an incorrect idea of the exit
-	 * latency for the link state, and could start a device-initiated
-	 * U1/U2 when the exit latencies are too high.
-	 */
-	if ((state == USB3_LPM_U1 &&
-				(u1_sel > USB3_LPM_MAX_U1_SEL_PEL ||
-				 u1_pel > USB3_LPM_MAX_U1_SEL_PEL)) ||
-			(state == USB3_LPM_U2 &&
-			 (u2_sel > USB3_LPM_MAX_U2_SEL_PEL ||
-			  u2_pel > USB3_LPM_MAX_U2_SEL_PEL))) {
-		dev_dbg(&udev->dev, "Device-initiated %s disabled due to long SEL %llu us or PEL %llu us\n",
-				usb3_lpm_names[state], u1_sel, u1_pel);
-		return -EINVAL;
-	}
-
-	/*
-	 * If we're enabling device-initiated LPM for one link state,
-	 * but the other link state has a too high SEL or PEL value,
-	 * just set those values to the max in the Set SEL request.
-	 */
-	if (u1_sel > USB3_LPM_MAX_U1_SEL_PEL)
-		u1_sel = USB3_LPM_MAX_U1_SEL_PEL;
-
-	if (u1_pel > USB3_LPM_MAX_U1_SEL_PEL)
-		u1_pel = USB3_LPM_MAX_U1_SEL_PEL;
-
-	if (u2_sel > USB3_LPM_MAX_U2_SEL_PEL)
-		u2_sel = USB3_LPM_MAX_U2_SEL_PEL;
-
-	if (u2_pel > USB3_LPM_MAX_U2_SEL_PEL)
-		u2_pel = USB3_LPM_MAX_U2_SEL_PEL;
-
-	/*
-	 * usb_enable_lpm() can be called as part of a failed device reset,
-	 * which may be initiated by an error path of a mass storage driver.
-	 * Therefore, use GFP_NOIO.
-	 */
-	sel_values = kmalloc(sizeof *(sel_values), GFP_NOIO);
-	if (!sel_values)
-		return -ENOMEM;
-
-	sel_values->u1_sel = u1_sel;
-	sel_values->u1_pel = u1_pel;
-	sel_values->u2_sel = cpu_to_le16(u2_sel);
-	sel_values->u2_pel = cpu_to_le16(u2_pel);
-
-	ret = usb_control_msg(udev, usb_sndctrlpipe(udev, 0),
-			USB_REQ_SET_SEL,
-			USB_RECIP_DEVICE,
-			0, 0,
-			sel_values, sizeof *(sel_values),
-			USB_CTRL_SET_TIMEOUT);
-	kfree(sel_values);
-	return ret;
-}
-
-/*
- * Enable or disable device-initiated U1 or U2 transitions.
- */
-static int usb_set_device_initiated_lpm(struct usb_device *udev,
-		enum usb3_link_state state, bool enable)
-{
-	int ret;
-	int feature;
-
-	switch (state) {
-	case USB3_LPM_U1:
-		feature = USB_DEVICE_U1_ENABLE;
-		break;
-	case USB3_LPM_U2:
-		feature = USB_DEVICE_U2_ENABLE;
-		break;
-	default:
-		dev_warn(&udev->dev, "%s: Can't %s non-U1 or U2 state.\n",
-				__func__, enable ? "enable" : "disable");
-		return -EINVAL;
-	}
-
-	if (udev->state != USB_STATE_CONFIGURED) {
-		dev_dbg(&udev->dev, "%s: Can't %s %s state "
-				"for unconfigured device.\n",
-				__func__, enable ? "enable" : "disable",
-				usb3_lpm_names[state]);
-		return 0;
-	}
-
-	if (enable) {
-		/*
-		 * Now send the control transfer to enable device-initiated LPM
-		 * for either U1 or U2.
-		 */
-		ret = usb_control_msg(udev, usb_sndctrlpipe(udev, 0),
-				USB_REQ_SET_FEATURE,
-				USB_RECIP_DEVICE,
-				feature,
-				0, NULL, 0,
-				USB_CTRL_SET_TIMEOUT);
-	} else {
-		ret = usb_control_msg(udev, usb_sndctrlpipe(udev, 0),
-				USB_REQ_CLEAR_FEATURE,
-				USB_RECIP_DEVICE,
-				feature,
-				0, NULL, 0,
-				USB_CTRL_SET_TIMEOUT);
-	}
-	if (ret < 0) {
-		dev_warn(&udev->dev, "%s of device-initiated %s failed.\n",
-				enable ? "Enable" : "Disable",
-				usb3_lpm_names[state]);
-		return -EBUSY;
-	}
-	return 0;
-}
-
-static int usb_set_lpm_timeout(struct usb_device *udev,
-		enum usb3_link_state state, int timeout)
-{
-	int ret;
-	int feature;
-
-	switch (state) {
-	case USB3_LPM_U1:
-		feature = USB_PORT_FEAT_U1_TIMEOUT;
-		break;
-	case USB3_LPM_U2:
-		feature = USB_PORT_FEAT_U2_TIMEOUT;
-		break;
-	default:
-		dev_warn(&udev->dev, "%s: Can't set timeout for non-U1 or U2 state.\n",
-				__func__);
-		return -EINVAL;
-	}
-
-	if (state == USB3_LPM_U1 && timeout > USB3_LPM_U1_MAX_TIMEOUT &&
-			timeout != USB3_LPM_DEVICE_INITIATED) {
-		dev_warn(&udev->dev, "Failed to set %s timeout to 0x%x, "
-				"which is a reserved value.\n",
-				usb3_lpm_names[state], timeout);
-		return -EINVAL;
-	}
-
-	ret = set_port_feature(udev->parent,
-			USB_PORT_LPM_TIMEOUT(timeout) | udev->portnum,
-			feature);
-	if (ret < 0) {
-		dev_warn(&udev->dev, "Failed to set %s timeout to 0x%x,"
-				"error code %i\n", usb3_lpm_names[state],
-				timeout, ret);
-		return -EBUSY;
-	}
-	if (state == USB3_LPM_U1)
-		udev->u1_params.timeout = timeout;
-	else
-		udev->u2_params.timeout = timeout;
-	return 0;
-}
-
-/*
- * Enable the hub-initiated U1/U2 idle timeouts, and enable device-initiated
- * U1/U2 entry.
- *
- * We will attempt to enable U1 or U2, but there are no guarantees that the
- * control transfers to set the hub timeout or enable device-initiated U1/U2
- * will be successful.
- *
- * If we cannot set the parent hub U1/U2 timeout, we attempt to let the xHCI
- * driver know about it.  If that call fails, it should be harmless, and just
- * take up more slightly more bus bandwidth for unnecessary U1/U2 exit latency.
- */
-static void usb_enable_link_state(struct usb_hcd *hcd, struct usb_device *udev,
-		enum usb3_link_state state)
-{
-	int timeout, ret;
-	__u8 u1_mel = udev->bos->ss_cap->bU1devExitLat;
-	__le16 u2_mel = udev->bos->ss_cap->bU2DevExitLat;
-
-	/* If the device says it doesn't have *any* exit latency to come out of
-	 * U1 or U2, it's probably lying.  Assume it doesn't implement that link
-	 * state.
-	 */
-	if ((state == USB3_LPM_U1 && u1_mel == 0) ||
-			(state == USB3_LPM_U2 && u2_mel == 0))
-		return;
-
-	/*
-	 * First, let the device know about the exit latencies
-	 * associated with the link state we're about to enable.
-	 */
-	ret = usb_req_set_sel(udev, state);
-	if (ret < 0) {
-		dev_warn(&udev->dev, "Set SEL for device-initiated %s failed.\n",
-				usb3_lpm_names[state]);
-		return;
-	}
-
-	/* We allow the host controller to set the U1/U2 timeout internally
-	 * first, so that it can change its schedule to account for the
-	 * additional latency to send data to a device in a lower power
-	 * link state.
-	 */
-	timeout = hcd->driver->enable_usb3_lpm_timeout(hcd, udev, state);
-
-	/* xHCI host controller doesn't want to enable this LPM state. */
-	if (timeout == 0)
-		return;
-
-	if (timeout < 0) {
-		dev_warn(&udev->dev, "Could not enable %s link state, "
-				"xHCI error %i.\n", usb3_lpm_names[state],
-				timeout);
-		return;
-	}
-
-	if (usb_set_lpm_timeout(udev, state, timeout))
-		/* If we can't set the parent hub U1/U2 timeout,
-		 * device-initiated LPM won't be allowed either, so let the xHCI
-		 * host know that this link state won't be enabled.
-		 */
-		hcd->driver->disable_usb3_lpm_timeout(hcd, udev, state);
-
-	/* Only a configured device will accept the Set Feature U1/U2_ENABLE */
-	else if (udev->actconfig)
-		usb_set_device_initiated_lpm(udev, state, true);
-
-}
-
-/*
- * Disable the hub-initiated U1/U2 idle timeouts, and disable device-initiated
- * U1/U2 entry.
- *
- * If this function returns -EBUSY, the parent hub will still allow U1/U2 entry.
- * If zero is returned, the parent will not allow the link to go into U1/U2.
- *
- * If zero is returned, device-initiated U1/U2 entry may still be enabled, but
- * it won't have an effect on the bus link state because the parent hub will
- * still disallow device-initiated U1/U2 entry.
- *
- * If zero is returned, the xHCI host controller may still think U1/U2 entry is
- * possible.  The result will be slightly more bus bandwidth will be taken up
- * (to account for U1/U2 exit latency), but it should be harmless.
- */
-static int usb_disable_link_state(struct usb_hcd *hcd, struct usb_device *udev,
-		enum usb3_link_state state)
-{
-	int feature;
-
-	switch (state) {
-	case USB3_LPM_U1:
-		feature = USB_PORT_FEAT_U1_TIMEOUT;
-		break;
-	case USB3_LPM_U2:
-		feature = USB_PORT_FEAT_U2_TIMEOUT;
-		break;
-	default:
-		dev_warn(&udev->dev, "%s: Can't disable non-U1 or U2 state.\n",
-				__func__);
-		return -EINVAL;
-	}
-
-	if (usb_set_lpm_timeout(udev, state, 0))
-		return -EBUSY;
-
-	usb_set_device_initiated_lpm(udev, state, false);
-
-	if (hcd->driver->disable_usb3_lpm_timeout(hcd, udev, state))
-		dev_warn(&udev->dev, "Could not disable xHCI %s timeout, "
-				"bus schedule bandwidth may be impacted.\n",
-				usb3_lpm_names[state]);
-	return 0;
-}
-
-/*
- * Disable hub-initiated and device-initiated U1 and U2 entry.
- * Caller must own the bandwidth_mutex.
- *
- * This will call usb_enable_lpm() on failure, which will decrement
- * lpm_disable_count, and will re-enable LPM if lpm_disable_count reaches zero.
- */
-int usb_disable_lpm(struct usb_device *udev)
-{
-	struct usb_hcd *hcd;
-
-	if (!udev || !udev->parent ||
-			udev->speed != USB_SPEED_SUPER ||
-			!udev->lpm_capable)
-		return 0;
-
-	hcd = bus_to_hcd(udev->bus);
-	if (!hcd || !hcd->driver->disable_usb3_lpm_timeout)
-		return 0;
-
-	udev->lpm_disable_count++;
-	if ((udev->u1_params.timeout == 0 && udev->u2_params.timeout == 0))
-		return 0;
-
-	/* If LPM is enabled, attempt to disable it. */
-	if (usb_disable_link_state(hcd, udev, USB3_LPM_U1))
-		goto enable_lpm;
-	if (usb_disable_link_state(hcd, udev, USB3_LPM_U2))
-		goto enable_lpm;
-
-	return 0;
-
-enable_lpm:
-	usb_enable_lpm(udev);
-	return -EBUSY;
-}
-EXPORT_SYMBOL_GPL(usb_disable_lpm);
-
-/* Grab the bandwidth_mutex before calling usb_disable_lpm() */
-int usb_unlocked_disable_lpm(struct usb_device *udev)
-{
-	struct usb_hcd *hcd = bus_to_hcd(udev->bus);
-	int ret;
-
-	if (!hcd)
-		return -EINVAL;
-
-	mutex_lock(hcd->bandwidth_mutex);
-	ret = usb_disable_lpm(udev);
-	mutex_unlock(hcd->bandwidth_mutex);
-
-	return ret;
-}
-EXPORT_SYMBOL_GPL(usb_unlocked_disable_lpm);
-
-/*
- * Attempt to enable device-initiated and hub-initiated U1 and U2 entry.  The
- * xHCI host policy may prevent U1 or U2 from being enabled.
- *
- * Other callers may have disabled link PM, so U1 and U2 entry will be disabled
- * until the lpm_disable_count drops to zero.  Caller must own the
- * bandwidth_mutex.
- */
-void usb_enable_lpm(struct usb_device *udev)
-{
-	struct usb_hcd *hcd;
-
-	if (!udev || !udev->parent ||
-			udev->speed != USB_SPEED_SUPER ||
-			!udev->lpm_capable)
-		return;
-
-	udev->lpm_disable_count--;
-	hcd = bus_to_hcd(udev->bus);
-	/* Double check that we can both enable and disable LPM.
-	 * Device must be configured to accept set feature U1/U2 timeout.
-	 */
-	if (!hcd || !hcd->driver->enable_usb3_lpm_timeout ||
-			!hcd->driver->disable_usb3_lpm_timeout)
-		return;
-
-	if (udev->lpm_disable_count > 0)
-		return;
-
-	usb_enable_link_state(hcd, udev, USB3_LPM_U1);
-	usb_enable_link_state(hcd, udev, USB3_LPM_U2);
-}
-EXPORT_SYMBOL_GPL(usb_enable_lpm);
-
-/* Grab the bandwidth_mutex before calling usb_enable_lpm() */
-void usb_unlocked_enable_lpm(struct usb_device *udev)
-{
-	struct usb_hcd *hcd = bus_to_hcd(udev->bus);
-
-	if (!hcd)
-		return;
-
-	mutex_lock(hcd->bandwidth_mutex);
-	usb_enable_lpm(udev);
-	mutex_unlock(hcd->bandwidth_mutex);
-}
-EXPORT_SYMBOL_GPL(usb_unlocked_enable_lpm);
-
-
 #else	/* CONFIG_PM */
 
 #define hub_suspend		NULL
 #define hub_resume		NULL
 #define hub_reset_resume	NULL
-
-int usb_disable_lpm(struct usb_device *udev)
-{
-	return 0;
-}
-EXPORT_SYMBOL_GPL(usb_disable_lpm);
-
-void usb_enable_lpm(struct usb_device *udev) { }
-EXPORT_SYMBOL_GPL(usb_enable_lpm);
-
-int usb_unlocked_disable_lpm(struct usb_device *udev)
-{
-	return 0;
-}
-EXPORT_SYMBOL_GPL(usb_unlocked_disable_lpm);
-
-void usb_unlocked_enable_lpm(struct usb_device *udev) { }
-EXPORT_SYMBOL_GPL(usb_unlocked_enable_lpm);
-
-int usb_disable_ltm(struct usb_device *udev)
-{
-	return 0;
-}
-EXPORT_SYMBOL_GPL(usb_disable_ltm);
-
-void usb_enable_ltm(struct usb_device *udev) { }
-EXPORT_SYMBOL_GPL(usb_enable_ltm);
-
-static int hub_handle_remote_wakeup(struct usb_hub *hub, unsigned int port,
-		u16 portstatus, u16 portchange)
-{
-	return 0;
-}
-
-#endif	/* CONFIG_PM */
+#endif
 
 
 /* USB 2.0 spec, 7.1.7.3 / fig 7-29:
@@ -3483,8 +4016,6 @@ void usb_ep0_reinit(struct usb_device *udev)
 }
 EXPORT_SYMBOL_GPL(usb_ep0_reinit);
 
-#define usb_sndaddr0pipe()	(PIPE_CONTROL << 30)
-#define usb_rcvaddr0pipe()	((PIPE_CONTROL << 30) | USB_DIR_IN)
 
 static int hub_set_address(struct usb_device *udev, int devnum)
 {
@@ -3539,6 +4070,7 @@ hub_port_init (struct usb_hub *hub, struct usb_device *udev, int port1,
 	const char		*speed;
 	int			devnum = udev->devnum;
 
+	dump_stack(); 
 	/* root hub ports have a slightly longer reset period
 	 * (from USB 2.0 spec, section 7.1.7.5)
 	 */
@@ -3557,7 +4089,9 @@ hub_port_init (struct usb_hub *hub, struct usb_device *udev, int port1,
 
 	/* Reset the device; full speed may morph to high speed */
 	/* FIXME a USB 2.0 device may morph into SuperSpeed on reset. */
+	MYDBG(""); 
 	retval = hub_port_reset(hub, port1, udev, delay, false);
+	MYDBG(""); 
 	if (retval < 0)		/* error or disconnect */
 		goto fail;
 	/* success, speed is known */
@@ -3596,6 +4130,7 @@ hub_port_init (struct usb_hub *hub, struct usb_device *udev, int port1,
 	default:
 		goto fail;
 	}
+	MYDBG("");
 
 	if (udev->speed == USB_SPEED_WIRELESS)
 		speed = "variable speed Wireless";
@@ -3636,6 +4171,7 @@ hub_port_init (struct usb_hub *hub, struct usb_device *udev, int port1,
 	 * value.
 	 */
 	for (i = 0; i < GET_DESCRIPTOR_TRIES; (++i, msleep(100))) {
+		MYDBG("");
 		if (USE_NEW_SCHEME(retry_counter) && !(hcd->driver->flags & HCD_USB3)) {
 			struct usb_device_descriptor *buf;
 			int r = 0;
@@ -3820,9 +4356,6 @@ check_highspeed (struct usb_hub *hub, struct usb_device *udev, int port1)
 	struct usb_qualifier_descriptor	*qual;
 	int				status;
 
-	if (udev->quirks & USB_QUIRK_DEVICE_QUALIFIER)
-		return;
-
 	qual = kmalloc (sizeof *qual, GFP_KERNEL);
 	if (qual == NULL)
 		return;
@@ -3853,7 +4386,7 @@ hub_power_remaining (struct usb_hub *hub)
 
 	remaining = hdev->bus_mA - hub->descriptor->bHubContrCurrent;
 	for (port1 = 1; port1 <= hdev->maxchild; ++port1) {
-		struct usb_device	*udev = hub->ports[port1 - 1]->child;
+		struct usb_device	*udev = hdev->children[port1 - 1];
 		int			delta;
 
 		if (!udev)
@@ -3900,6 +4433,7 @@ static void hub_port_connect_change(struct usb_hub *hub, int port1,
 	struct usb_device *udev;
 	int status, i;
 
+	MYDBG("");
 	dev_dbg (hub_dev,
 		"port %d, status %04x, change %04x, %s\n",
 		port1, portstatus, portchange, portspeed(hub, portstatus));
@@ -3917,7 +4451,7 @@ static void hub_port_connect_change(struct usb_hub *hub, int port1,
 #endif
 
 	/* Try to resuscitate an existing device */
-	udev = hub->ports[port1 - 1]->child;
+	udev = hdev->children[port1-1];
 	if ((portstatus & USB_PORT_STAT_CONNECTION) && udev &&
 			udev->state != USB_STATE_NOTATTACHED) {
 		usb_lock_device(udev);
@@ -3946,7 +4480,7 @@ static void hub_port_connect_change(struct usb_hub *hub, int port1,
 
 	/* Disconnect any existing devices under this port */
 	if (udev)
-		usb_disconnect(&hub->ports[port1 - 1]->child);
+		usb_disconnect(&hdev->children[port1-1]);
 	clear_bit(port1, hub->change_bits);
 
 	/* We can forget about a "removed" device when there's a physical
@@ -4016,9 +4550,14 @@ static void hub_port_connect_change(struct usb_hub *hub, int port1,
 		}
 
 		/* reset (non-USB 3.0 devices) and get descriptor */
+		MYDBG("");
 		status = hub_port_init(hub, udev, port1, i);
 		if (status < 0)
+		{
+			MYDBG(""); 
 			goto loop;
+		}
+		MYDBG(""); 
 
 		usb_detect_quirks(udev);
 		if (udev->quirks & USB_QUIRK_DELAY_INIT)
@@ -4075,7 +4614,7 @@ static void hub_port_connect_change(struct usb_hub *hub, int port1,
 		if (hdev->state == USB_STATE_NOTATTACHED)
 			status = -ENOTCONN;
 		else
-			hub->ports[port1 - 1]->child = udev;
+			hdev->children[port1-1] = udev;
 		spin_unlock_irq(&device_state_lock);
 
 		/* Run it through the hoops (find a driver, etc) */
@@ -4083,9 +4622,17 @@ static void hub_port_connect_change(struct usb_hub *hub, int port1,
 			status = usb_new_device(udev);
 			if (status) {
 				spin_lock_irq(&device_state_lock);
-				hub->ports[port1 - 1]->child = NULL;
+				hdev->children[port1-1] = NULL;
 				spin_unlock_irq(&device_state_lock);
 			}
+#ifdef MTK_ICUSB_SUPPORT
+			g_sim_dev = udev;
+			MYDBG("get new device !!!, BUILD TIME : %s, g_sim_dev : %x\n", __TIME__, g_sim_dev);
+#endif
+#ifdef ORG_SUSPEND_RESUME_TEST
+			g_sim_dev = udev;
+			MYDBG("get new device !!!, BUILD TIME : %s, g_sim_dev : %x\n", __TIME__, g_sim_dev);
+#endif
 		}
 
 		if (status)
@@ -4129,7 +4676,7 @@ static int hub_handle_remote_wakeup(struct usb_hub *hub, unsigned int port,
 	int ret;
 
 	hdev = hub->hdev;
-	udev = hub->ports[port - 1]->child;
+	udev = hdev->children[port-1];
 	if (!hub_is_superspeed(hdev)) {
 		if (!(portchange & USB_PORT_STAT_C_SUSPEND))
 			return 0;
@@ -4234,6 +4781,7 @@ static void hub_events(void)
 			dev_dbg (hub_dev, "resetting for error %d\n",
 				hub->error);
 
+			MYDBG("");
 			ret = usb_reset_device(hdev);
 			if (ret) {
 				dev_dbg (hub_dev,
@@ -4283,7 +4831,7 @@ static void hub_events(void)
 				 */
 				if (!(portstatus & USB_PORT_STAT_ENABLE)
 				    && !connect_change
-				    && hub->ports[i - 1]->child) {
+				    && hdev->children[i-1]) {
 					dev_err (hub_dev,
 					    "port %i "
 					    "disabled by hub (EMI?), "
@@ -4604,6 +5152,7 @@ static int usb_reset_and_verify_device(struct usb_device *udev)
 	int 				i, ret = 0;
 	int				port1 = udev->portnum;
 
+	MYDBG("");
 	if (udev->state == USB_STATE_NOTATTACHED ||
 			udev->state == USB_STATE_SUSPENDED) {
 		dev_dbg(&udev->dev, "device reset not allowed in state %d\n",
@@ -4733,6 +5282,7 @@ re_enumerate:
  */
 int usb_reset_device(struct usb_device *udev)
 {
+	MYDBG("");
 	int ret;
 	int i;
 	struct usb_host_config *config = udev->actconfig;
@@ -4851,10 +5401,9 @@ EXPORT_SYMBOL_GPL(usb_queue_reset_device);
 struct usb_device *usb_hub_find_child(struct usb_device *hdev,
 		int port1)
 {
-	struct usb_hub *hub = hdev_to_hub(hdev);
-
 	if (port1 < 1 || port1 > hdev->maxchild)
 		return NULL;
-	return hub->ports[port1 - 1]->child;
+
+	return hdev->children[port1-1];
 }
 EXPORT_SYMBOL_GPL(usb_hub_find_child);

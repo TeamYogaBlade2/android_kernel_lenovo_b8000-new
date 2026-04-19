@@ -428,6 +428,7 @@ enum usb_device_removable {
  *	access from userspace
  * @usbfs_dentry: usbfs dentry entry for the device
  * @maxchild: number of ports if hub
+ * @children: child devices - USB devices that are attached to this hub
  * @quirks: quirks of the whole device
  * @urbnum: number of URBs submitted for the whole device
  * @active_duration: total time device is not suspended
@@ -501,6 +502,7 @@ struct usb_device {
 #endif
 
 	int maxchild;
+	struct usb_device **children;
 
 	u32 quirks;
 	atomic_t urbnum;

@@ -45,6 +45,9 @@
 #include <linux/crc32.h>
 #include <linux/err.h>
 #include "ubi.h"
+#ifdef CONFIG_PWR_LOSS_MTK_SPOH
+#include <mach/power_loss_test.h>
+#endif
 
 /* Number of physical eraseblocks reserved for atomic LEB change operation */
 #define EBA_RESERVED_PEBS 1
@@ -57,7 +60,7 @@
  * global sequence counter value. It also increases the global sequence
  * counter.
  */
-static unsigned long long next_sqnum(struct ubi_device *ubi)
+unsigned long long next_sqnum(struct ubi_device *ubi)
 {
 	unsigned long long sqnum;
 
@@ -76,7 +79,11 @@ static unsigned long long next_sqnum(struct ubi_device *ubi)
  * This function returns compatibility flags for an internal volume. User
  * volumes have no compatibility flags, so %0 is returned.
  */
+#ifdef CONFIG_BLB
+int ubi_get_compat(const struct ubi_device *ubi, int vol_id)
+#else
 static int ubi_get_compat(const struct ubi_device *ubi, int vol_id)
+#endif
 {
 	if (vol_id == UBI_LAYOUT_VOLUME_ID)
 		return UBI_LAYOUT_VOLUME_COMPAT;
@@ -340,10 +347,15 @@ int ubi_eba_unmap_leb(struct ubi_device *ubi, struct ubi_volume *vol,
 
 	dbg_eba("erase LEB %d:%d, PEB %d", vol_id, lnum, pnum);
 
+
+#ifdef CONFIG_MTD_UBI_FASTMAP
 	down_read(&ubi->fm_sem);
+#endif
 	vol->eba_tbl[lnum] = UBI_LEB_UNMAPPED;
+#ifdef CONFIG_MTD_UBI_FASTMAP
 	up_read(&ubi->fm_sem);
-	err = ubi_wl_put_peb(ubi, vol_id, lnum, pnum, 0);
+#endif
+	err = ubi_wl_put_peb(ubi, pnum, 0);
 
 out_unlock:
 	leb_write_unlock(ubi, vol_id, lnum);
@@ -551,10 +563,14 @@ retry:
 	mutex_unlock(&ubi->buf_mutex);
 	ubi_free_vid_hdr(ubi, vid_hdr);
 
+#ifdef CONFIG_MTD_UBI_FASTMAP
 	down_read(&ubi->fm_sem);
+#endif
 	vol->eba_tbl[lnum] = new_pnum;
+#ifdef CONFIG_MTD_UBI_FASTMAP
 	up_read(&ubi->fm_sem);
-	ubi_wl_put_peb(ubi, vol_id, lnum, pnum, 1);
+#endif
+	ubi_wl_put_peb(ubi, pnum, 1);
 
 	ubi_msg("data was successfully recovered");
 	return 0;
@@ -581,6 +597,10 @@ write_error:
 	goto retry;
 }
 
+#ifdef CONFIG_BLB
+extern u32 mtk_nand_paired_page_transfer(u32, bool);
+#endif
+
 /**
  * ubi_eba_write_leb - write data to dynamic volume.
  * @ubi: UBI device description object
@@ -600,6 +620,13 @@ int ubi_eba_write_leb(struct ubi_device *ubi, struct ubi_volume *vol, int lnum,
 {
 	int err, pnum, tries = 0, vol_id = vol->vol_id;
 	struct ubi_vid_hdr *vid_hdr;
+#ifdef CONFIG_BLB
+	int page_start, page_no, backup_pnum;
+	int i, backup_cnt = 0, had_backup_cnt = 0;
+	int sqnum, backup_tries = 0;
+	struct ubi_volume *backup_vol;
+	struct ubi_blb_spare *blb_spare = (struct ubi_blb_spare *)ubi->oobbuf;
+#endif
 
 	if (ubi->ro_mode)
 		return -EROFS;
@@ -610,18 +637,183 @@ int ubi_eba_write_leb(struct ubi_device *ubi, struct ubi_volume *vol, int lnum,
 
 	pnum = vol->eba_tbl[lnum];
 	if (pnum >= 0) {
-		dbg_eba("write %d bytes at offset %d of LEB %d:%d, PEB %d",
+		dbg_eba("write %d bytes at offset 0x%x of LEB %d:%d, PEB %d",
 			len, offset, vol_id, lnum, pnum);
+
+#ifdef CONFIG_BLB
+                dbg_eba("write %d pages(%d) at page %d of PEB %d",
+                        len/ubi->mtd->writesize, len, (offset+ubi->leb_start)/ubi->mtd->writesize, pnum);
+
+                page_start = (offset+ubi->leb_start)/ubi->mtd->writesize;
+		for(i=0 ; i<(len/ubi->mtd->writesize) ; i++) {
+			page_no = mtk_nand_paired_page_transfer(page_start+i, true);
+			if(page_no != (page_start+i)) {
+				if(page_no >= page_start)
+					break;  // not at risk, stop backup
+				backup_cnt++;
+			}
+		}
+		if(backup_cnt > 0) {
+			err = leb_write_lock(ubi, UBI_BACKUP_VOLUME_ID, 0);
+			dbg_eba("needs to backup %d LSB pages", backup_cnt);
+			backup_vol = ubi->volumes[vol_id2idx(ubi, UBI_BACKUP_VOLUME_ID)];
+			backup_pnum = backup_vol->eba_tbl[0];
+			if (backup_pnum >= 0) {
+				// check if enough free pages
+				if((ubi->peb_size-ubi->next_offset) < backup_cnt*ubi->mtd->writesize || ubi->leb_scrub == 1) {
+					dbg_eba("not enough free space(%d) to backup(%d)", (ubi->peb_size-ubi->next_offset), backup_cnt*ubi->mtd->writesize);
+					backup_vol->eba_tbl[0] = UBI_LEB_UNMAPPED;
+					err = ubi_wl_put_peb(ubi, backup_pnum, 0);
+					ubi->leb_scrub = 0;
+					if(err)
+					{
+						leb_write_unlock(ubi, vol_id, lnum);
+						leb_write_unlock(ubi, UBI_BACKUP_VOLUME_ID, 0);
+						return err;
+					}
+				}
+			}
+
+retry_backup_leb:
+			if(backup_vol->eba_tbl[0] == UBI_LEB_UNMAPPED) {
+				int _start =0, _start0, _start1;
+				_start0 = mtk_nand_paired_page_transfer(0, false);
+				_start1 = mtk_nand_paired_page_transfer(1, false);
+				if(_start0 < _start1)
+					_start = _start1;
+				else
+					_start = _start0;
+
+				vid_hdr = ubi_zalloc_vid_hdr(ubi, GFP_NOFS);
+				if (!vid_hdr) {
+					leb_write_unlock(ubi, vol_id, lnum);
+					leb_write_unlock(ubi, UBI_BACKUP_VOLUME_ID, 0);
+					return -ENOMEM;
+				}
+				vid_hdr->vol_type = UBI_VID_DYNAMIC;
+				vid_hdr->sqnum = cpu_to_be64(next_sqnum(ubi));
+				vid_hdr->vol_id = cpu_to_be32(UBI_BACKUP_VOLUME_ID);
+				vid_hdr->lnum = cpu_to_be32(0);
+				vid_hdr->compat = ubi_get_compat(ubi, UBI_BACKUP_VOLUME_ID);
+				vid_hdr->data_pad = cpu_to_be32(backup_vol->data_pad);
+
+				backup_pnum = ubi_wl_get_peb(ubi);
+				if (backup_pnum < 0) {
+					ubi_free_vid_hdr(ubi, vid_hdr);
+					leb_write_unlock(ubi, vol_id, lnum);
+					leb_write_unlock(ubi, UBI_BACKUP_VOLUME_ID, 0);
+					return pnum;
+				}
+				//ubi_msg("map backup :%d", backup_pnum);
+				err = ubi_io_write_vid_hdr(ubi, backup_pnum, vid_hdr);
+				if (err) {
+					ubi_warn("failed to write VID header to LEB 0x%x:%d, PEB %d",
+							UBI_BACKUP_VOLUME_ID, 0, backup_pnum);
+					if(err != -EIO || !ubi->bad_allowed)
+					{
+						ubi_ro_mode(ubi);
+						leb_write_unlock(ubi, vol_id, lnum);
+						leb_write_unlock(ubi, UBI_BACKUP_VOLUME_ID, 0);
+						ubi_free_vid_hdr(ubi, vid_hdr);
+						return err;
+					}
+					else
+					{
+						err = ubi_wl_put_peb(ubi, backup_pnum, 1);
+						if (err || ++backup_tries > UBI_IO_RETRIES) {
+							ubi_ro_mode(ubi);
+							leb_write_unlock(ubi, vol_id, lnum);
+							leb_write_unlock(ubi, UBI_BACKUP_VOLUME_ID, 0);
+							ubi_free_vid_hdr(ubi, vid_hdr);
+							return err;
+						}
+						ubi_msg("try another backup PEB");
+						goto retry_backup_leb;
+					}
+				}
+				ubi_free_vid_hdr(ubi, vid_hdr);
+				backup_vol->eba_tbl[0] = backup_pnum;
+				ubi->next_offset = (_start+1) * ubi->mtd->writesize; //skip paired page of 0/1
+				ubi_msg("blb write start from page %d\n", _start+1);
+			}
+
+			blb_spare->pnum = cpu_to_be16(pnum);
+			blb_spare->lnum = cpu_to_be16(lnum);
+			blb_spare->vol_id = cpu_to_be16(vol_id);
+			for(i=0 ; i<(len/ubi->mtd->writesize) ; i++) {
+				page_no = mtk_nand_paired_page_transfer(page_start+i, true);
+				if(backup_cnt == had_backup_cnt)
+					break;
+
+				if(page_no == page_start+i) //skip lsb
+					continue;
+
+				had_backup_cnt++;
+				err = ubi_io_read_oob(ubi, ubi->databuf, NULL ,pnum, page_no * ubi->mtd->writesize);
+				if (err && err != UBI_IO_BITFLIPS) {
+					ubi_warn("failed to read from LEB %d:%d, PEB %d",
+							vol->vol_id, lnum, pnum);
+					leb_write_unlock(ubi, vol_id, lnum);
+					leb_write_unlock(ubi, UBI_BACKUP_VOLUME_ID, 0);
+					return err;
+				}
+
+				sqnum = (had_backup_cnt==backup_cnt) ? backup_cnt : 0;
+				blb_spare->sqnum = cpu_to_be16(sqnum);
+				blb_spare->page = cpu_to_be16(page_no);
+				dbg_eba("write backup page to leb 0x%x:%d, PEB %d, Offset 0x%x",UBI_BACKUP_VOLUME_ID, 0, backup_pnum,ubi->next_offset);
+				err = ubi_io_write_oob(ubi, ubi->databuf, ubi->oobbuf, backup_pnum, ubi->next_offset);
+				if (err) {
+					ubi_warn("failed to write to LEB 0x%x:%d, PEB %d",
+							UBI_BACKUP_VOLUME_ID, 0, backup_pnum);
+					if(err != -EIO || !ubi->bad_allowed)
+					{
+						ubi_ro_mode(ubi);
+						leb_write_unlock(ubi, vol_id, lnum);
+						leb_write_unlock(ubi, UBI_BACKUP_VOLUME_ID, 0);
+						return err;
+					}
+					else
+					{
+						err = ubi_wl_put_peb(ubi, backup_pnum, 1);
+						if (err || ++backup_tries > UBI_IO_RETRIES) {
+							ubi_ro_mode(ubi);
+							leb_write_unlock(ubi, vol_id, lnum);
+							leb_write_unlock(ubi, UBI_BACKUP_VOLUME_ID, 0);
+							//ubi_free_vid_hdr(ubi, vid_hdr);
+							return err;
+						}
+						//vid_hdr->sqnum = cpu_to_be64(next_sqnum(ubi));
+						backup_vol->eba_tbl[0] = UBI_LEB_UNMAPPED;
+						ubi_msg("try another backup PEB");
+						goto retry_backup_leb;
+					}
+				}
+				dbg_eba("backup %d:%d to %d:%d, sqnum %d", pnum, page_no, backup_pnum,
+						ubi->next_offset/ubi->mtd->writesize, sqnum);
+				ubi->next_offset += ubi->mtd->writesize;
+				
+			}
+			//if (vid_hdr)
+			//ubi_free_vid_hdr(ubi, vid_hdr);
+		}
+#endif
 
 		err = ubi_io_write_data(ubi, buf, pnum, offset, len);
 		if (err) {
 			ubi_warn("failed to write data to PEB %d", pnum);
 			if (err == -EIO && ubi->bad_allowed)
 				err = recover_peb(ubi, pnum, vol_id, lnum, buf,
-						  offset, len);
+						offset, len);
 			if (err)
 				ubi_ro_mode(ubi);
 		}
+#ifdef CONFIG_BLB
+		if(backup_cnt > 0) {
+			leb_write_unlock(ubi, UBI_BACKUP_VOLUME_ID, 0);
+			atomic_add(backup_cnt, &ubi->lbb);
+		}
+#endif
 		leb_write_unlock(ubi, vol_id, lnum);
 		return err;
 	}
@@ -671,9 +863,13 @@ retry:
 		}
 	}
 
+#ifdef CONFIG_MTD_UBI_FASTMAP
 	down_read(&ubi->fm_sem);
+#endif
 	vol->eba_tbl[lnum] = pnum;
+#ifdef CONFIG_MTD_UBI_FASTMAP
 	up_read(&ubi->fm_sem);
+#endif
 
 	leb_write_unlock(ubi, vol_id, lnum);
 	ubi_free_vid_hdr(ubi, vid_hdr);
@@ -791,9 +987,13 @@ retry:
 	}
 
 	ubi_assert(vol->eba_tbl[lnum] < 0);
+#ifdef CONFIG_MTD_UBI_FASTMAP
 	down_read(&ubi->fm_sem);
+#endif
 	vol->eba_tbl[lnum] = pnum;
+#ifdef CONFIG_MTD_UBI_FASTMAP
 	up_read(&ubi->fm_sem);
+#endif
 
 	leb_write_unlock(ubi, vol_id, lnum);
 	ubi_free_vid_hdr(ubi, vid_hdr);
@@ -893,6 +1093,9 @@ retry:
 
 	dbg_eba("change LEB %d:%d, PEB %d, write VID hdr to PEB %d",
 		vol_id, lnum, vol->eba_tbl[lnum], pnum);
+#ifdef CONFIG_PWR_LOSS_MTK_SPOH
+    PL_RESET_ON_CASE("NAND", "LEB_Change1");
+#endif
 
 	err = ubi_io_write_vid_hdr(ubi, pnum, vid_hdr);
 	if (err) {
@@ -900,6 +1103,9 @@ retry:
 			 vol_id, lnum, pnum);
 		goto write_error;
 	}
+#ifdef CONFIG_PWR_LOSS_MTK_SPOH
+    PL_RESET_ON_CASE("NAND", "LEB_Change2");
+#endif
 
 	err = ubi_io_write_data(ubi, buf, pnum, 0, len);
 	if (err) {
@@ -914,9 +1120,13 @@ retry:
 			goto out_leb_unlock;
 	}
 
+#ifdef CONFIG_MTD_UBI_FASTMAP
 	down_read(&ubi->fm_sem);
+#endif
 	vol->eba_tbl[lnum] = pnum;
+#ifdef CONFIG_MTD_UBI_FASTMAP
 	up_read(&ubi->fm_sem);
+#endif
 
 out_leb_unlock:
 	leb_write_unlock(ubi, vol_id, lnum);
@@ -989,7 +1199,7 @@ static int is_error_sane(int err)
  *   o a negative error code in case of failure.
  */
 int ubi_eba_copy_leb(struct ubi_device *ubi, int from, int to,
-		     struct ubi_vid_hdr *vid_hdr)
+		     struct ubi_vid_hdr *vid_hdr, int do_wl)
 {
 	int err, vol_id, lnum, data_size, aldata_size, idx;
 	struct ubi_volume *vol;
@@ -1133,6 +1343,15 @@ int ubi_eba_copy_leb(struct ubi_device *ubi, int from, int to,
 				err = MOVE_TARGET_WR_ERR;
 			goto out_unlock_buf;
 		}
+//MTK start: count wl/scrubbing size
+		if(do_wl == 1) {
+			ubi->wl_count++;
+			ubi->wl_size += aldata_size;
+		} else if(do_wl == 2) {
+			ubi->scrub_count++;
+			ubi->scrub_size += aldata_size;
+		}
+//MTK end
 
 		cond_resched();
 
@@ -1164,9 +1383,13 @@ int ubi_eba_copy_leb(struct ubi_device *ubi, int from, int to,
 	}
 
 	ubi_assert(vol->eba_tbl[lnum] == from);
+#ifdef CONFIG_MTD_UBI_FASTMAP
 	down_read(&ubi->fm_sem);
+#endif
 	vol->eba_tbl[lnum] = to;
+#ifdef CONFIG_MTD_UBI_FASTMAP
 	up_read(&ubi->fm_sem);
+#endif
 
 out_unlock_buf:
 	mutex_unlock(&ubi->buf_mutex);
@@ -1226,14 +1449,14 @@ static void print_rsvd_warning(struct ubi_device *ubi,
  * If a bad EBA table entry was found it will be printed out and
  * ubi_assert() triggers.
  */
-int self_check_eba(struct ubi_device *ubi, struct ubi_attach_info *ai_fastmap,
-		   struct ubi_attach_info *ai_scan)
+int self_check_eba(struct ubi_device *ubi, struct ubi_scan_info *ai_fastmap,
+		   struct ubi_scan_info *ai_scan)
 {
 	int i, j, num_volumes, ret = 0;
 	int **scan_eba, **fm_eba;
-	struct ubi_ainf_volume *av;
+	struct ubi_scan_volume *av;
 	struct ubi_volume *vol;
-	struct ubi_ainf_peb *aeb;
+	struct ubi_scan_leb *aeb;
 	struct rb_node *rb;
 
 	num_volumes = ubi->vtbl_slots + UBI_INT_VOL_COUNT;
@@ -1270,14 +1493,14 @@ int self_check_eba(struct ubi_device *ubi, struct ubi_attach_info *ai_fastmap,
 		for (j = 0; j < vol->reserved_pebs; j++)
 			scan_eba[i][j] = fm_eba[i][j] = UBI_LEB_UNMAPPED;
 
-		av = ubi_find_av(ai_scan, idx2vol_id(ubi, i));
+		av = ubi_scan_find_sv(ai_scan, idx2vol_id(ubi, i));
 		if (!av)
 			continue;
 
 		ubi_rb_for_each_entry(rb, aeb, &av->root, u.rb)
 			scan_eba[i][aeb->lnum] = aeb->pnum;
 
-		av = ubi_find_av(ai_fastmap, idx2vol_id(ubi, i));
+		av = ubi_scan_find_sv(ai_fastmap, idx2vol_id(ubi, i));
 		if (!av)
 			continue;
 
@@ -1313,7 +1536,7 @@ out_free:
 }
 
 /**
- * ubi_eba_init - initialize the EBA sub-system using attaching information.
+ * ubi_eba_init_scan - initialize the EBA sub-system using scanning information.
  * @ubi: UBI device description object
  * @si: scanning information
  *

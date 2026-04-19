@@ -26,10 +26,16 @@
 #include <linux/slab.h>
 #include <linux/profile.h>
 #include <linux/interrupt.h>
-
 #include <trace/events/sched.h>
-
 #include "sched.h"
+
+#include <mtlbprof/mtlbprof.h>
+
+#ifdef CONFIG_MT_LOAD_BALANCE_ENHANCEMENT
+#ifdef CONFIG_LOCAL_TIMERS
+#include <asm/smp_twd.h>
+#endif
+#endif
 
 /*
  * Targeted preemption latency for CPU-bound tasks:
@@ -109,7 +115,11 @@ unsigned int __read_mostly sysctl_sched_shares_window = 10000000UL;
   */
 unsigned int sysctl_sched_cfs_bandwidth_slice = 5000UL;
 #endif
-
+#ifdef CONFIG_MTK_SCHED_CMP_TGS
+#ifdef CONFIG_MTK_SCHED_CMP_LAZY_BALANCE
+static int need_lazy_balance(int dst_cpu, int src_cpu, struct task_struct *p);
+#endif
+#endif
 /*
  * Increase the granularity value when there are more CPUs,
  * because with more CPUs the 'effective latency' as visible
@@ -156,6 +166,219 @@ void sched_init_granularity(void)
 {
 	update_sysctl();
 }
+#ifdef CONFIG_MTK_SCHED_CMP_PACK_SMALL_TASK
+/*
+ * Save the id of the optimal CPU that should be used to pack small tasks
+ * The value -1 is used when no buddy has been found
+ */
+DEFINE_PER_CPU(int, sd_pack_buddy) = {-1};
+struct cpumask buddy_cpu_map = {{0}};
+
+/* Look for the best buddy CPU that can be used to pack small tasks
+ * We make the assumption that it doesn't wort to pack on CPU that share the
+ * same powerline. We looks for the 1st sched_domain without the
+ * SD_SHARE_POWERLINE flag. Then We look for the sched_group witht the lowest
+ * power per core based on the assumption that their power efficiency is
+ * better */
+void update_packing_domain(int cpu)
+{
+	struct sched_domain *sd;
+	int id = -1;
+
+#ifdef CONFIG_MTK_SCHED_CMP_PACK_BUDDY_INFO
+	pr_info("[PACK] update_packing_domain() CPU%d\n", cpu);
+#endif /* CONFIG_MTK_SCHED_CMP_PACK_BUDDY_INFO */
+
+	sd = highest_flag_domain(cpu, SD_SHARE_POWERLINE);
+	if (!sd)
+	{
+		sd = rcu_dereference_check_sched_domain(cpu_rq(cpu)->sd);
+	}
+	else
+		if (cpumask_first(sched_domain_span(sd)) == cpu || !sd->parent)
+			sd = sd->parent;
+
+	while (sd) {
+		struct sched_group *sg = sd->groups;
+		struct sched_group *pack = sg;
+		struct sched_group *tmp = sg->next;
+
+#ifdef CONFIG_MTK_SCHED_CMP_PACK_BUDDY_INFO
+		pr_info("[PACK]  sd = 0x%08x, flags = %d\n", (unsigned int)sd, sd->flags);
+#endif /* CONFIG_MTK_SCHED_CMP_PACK_BUDDY_INFO */
+
+#ifdef CONFIG_MTK_SCHED_CMP_PACK_BUDDY_INFO
+		pr_info("[PACK]  sg = 0x%08x\n", (unsigned int)sg);
+#endif /* CONFIG_MTK_SCHED_CMP_PACK_BUDDY_INFO */
+
+		/* 1st CPU of the sched domain is a good candidate */
+		if (id == -1)
+			id = cpumask_first(sched_domain_span(sd));
+
+#ifdef CONFIG_MTK_SCHED_CMP_PACK_BUDDY_INFO
+		pr_info("[PACK]  First cpu in this sd id = %d\n", id);
+#endif /* CONFIG_MTK_SCHED_CMP_PACK_BUDDY_INFO */
+
+		/* Find sched group of candidate */
+		tmp = sd->groups;
+		do {
+			if (cpumask_test_cpu(id, sched_group_cpus(tmp))) {
+				sg = tmp;
+				break;
+			}
+		} while (tmp = tmp->next, tmp != sd->groups);
+
+#ifdef CONFIG_MTK_SCHED_CMP_PACK_BUDDY_INFO
+		pr_info("[PACK]  pack = 0x%08x\n", (unsigned int)sg);
+#endif /* CONFIG_MTK_SCHED_CMP_PACK_BUDDY_INFO */
+
+		pack = sg;
+		tmp = sg->next;
+
+		/* loop the sched groups to find the best one */
+		//Stop find the best one in the same Load Balance Domain
+		//while (tmp != sg) {
+		while (tmp != sg && !(sd->flags & SD_LOAD_BALANCE)) {
+			if (tmp->sgp->power * sg->group_weight <
+					sg->sgp->power * tmp->group_weight) {
+
+#ifdef CONFIG_MTK_SCHED_CMP_PACK_BUDDY_INFO
+				pr_info("[PACK]  Now sg power = %u, weight = %u, mask = %lu\n", sg->sgp->power, sg->group_weight, sg->cpumask[0]);
+				pr_info("[PACK]  Better sg power = %u, weight = %u, mask = %lu\n", tmp->sgp->power, tmp->group_weight, tmp->cpumask[0]);        
+#endif /* CONFIG_MTK_SCHED_CMP_PACK_BUDDY_INFO */
+      
+				pack = tmp;
+			}
+			tmp = tmp->next;
+		}
+
+		/* we have found a better group */
+		if (pack != sg) {
+			id = cpumask_first(sched_group_cpus(pack));
+
+#ifdef CONFIG_MTK_SCHED_CMP_PACK_BUDDY_INFO
+			pr_info("[PACK]  Better sg, first cpu id = %d\n", id);
+#endif /* CONFIG_MTK_SCHED_CMP_PACK_BUDDY_INFO */
+
+		}
+
+#ifdef CONFIG_MTK_SCHED_CMP_PACK_BUDDY_INFO
+		if(sd->parent) {
+			pr_info("[PACK]  cpu = %d, id = %d, sd->parent = 0x%08x, flags = %d, SD_LOAD_BALANCE = %d\n", cpu, id, (unsigned int)sd->parent, sd->parent->flags, SD_LOAD_BALANCE);
+			pr_info("[PACK]  %d\n", (id != cpu)); 
+			pr_info("[PACK]  0x%08x\n", (unsigned int)(sd->parent));  
+			pr_info("[PACK]  %d\n", (sd->parent->flags & SD_LOAD_BALANCE));      
+		}
+		else {
+			pr_info("[PACK]  cpu = %d, id = %d, sd->parent = 0x%08x\n", cpu, id, (unsigned int)sd->parent);      
+		}
+#endif /* CONFIG_MTK_SCHED_CMP_PACK_BUDDY_INFO */
+        
+
+		/* Look for another CPU than itself */
+		if ((id != cpu) || 
+				((sd->parent) && (sd->parent->flags & SD_LOAD_BALANCE))) {
+
+#ifdef CONFIG_MTK_SCHED_CMP_PACK_BUDDY_INFO
+			pr_info("[PACK]  Break\n");
+#endif /* CONFIG_MTK_SCHED_CMP_PACK_BUDDY_INFO */
+
+			break;
+		}
+		sd = sd->parent;
+	}
+
+#ifdef CONFIG_MTK_SCHED_CMP_PACK_BUDDY_INFO
+	pr_info("[PACK] CPU%d packing on CPU%d\n", cpu, id);
+	mt_sched_printf("[PACK] CPU%d packing on CPU%d\n", cpu, id);
+#endif /* CONFIG_MTK_SCHED_CMP_PACK_BUDDY_INFO */
+	if(per_cpu(sd_pack_buddy, cpu) != -1)
+		cpu_clear(per_cpu(sd_pack_buddy, cpu), buddy_cpu_map);
+	per_cpu(sd_pack_buddy, cpu) = id;
+	if(id != -1)
+		cpumask_set_cpu(id, &buddy_cpu_map);
+}
+
+#ifdef CONFIG_MTK_SCHED_CMP_POWER_AWARE_CONTROLLER
+DEFINE_PER_CPU(u32, BUDDY_CPU_RQ_USAGE);
+DEFINE_PER_CPU(u32, BUDDY_CPU_RQ_PERIOD);
+DEFINE_PER_CPU(u32, BUDDY_CPU_RQ_NR);
+DEFINE_PER_CPU(u32, TASK_USGAE);
+DEFINE_PER_CPU(u32, TASK_PERIOD);
+u32 PACK_FROM_CPUX_TO_CPUY_COUNT[NR_CPUS][NR_CPUS];
+u32 AVOID_LOAD_BALANCE_FROM_CPUX_TO_CPUY_COUNT[NR_CPUS][NR_CPUS];
+u32 AVOID_WAKE_UP_FROM_CPUX_TO_CPUY_COUNT[NR_CPUS][NR_CPUS];
+u32 TASK_PACK_CPU_COUNT[4][NR_CPUS] = {{0}};
+u32 PA_ENABLE = 1;
+u32 PA_MON_ENABLE = 0;
+char PA_MON[4][TASK_COMM_LEN]={{0}};
+#endif /* CONFIG_MTK_SCHED_CMP_POWER_AWARE_CONTROLLER */
+
+static inline bool is_buddy_busy(int cpu)
+{
+	struct rq *rq = cpu_rq(cpu);
+
+	/*
+	 * A busy buddy is a CPU with a high load or a small load with a lot of
+	 * running tasks.
+	 */
+
+#ifdef CONFIG_MTK_SCHED_CMP_POWER_AWARE_CONTROLLER
+	per_cpu(BUDDY_CPU_RQ_USAGE, cpu) = rq->avg.usage_avg_sum;
+	per_cpu(BUDDY_CPU_RQ_PERIOD, cpu) = rq->avg.runnable_avg_period;	
+	per_cpu(BUDDY_CPU_RQ_NR, cpu) = rq->nr_running;	
+#endif /* CONFIG_MTK_SCHED_CMP_POWER_AWARE_CONTROLLER */
+
+	return ((rq->avg.usage_avg_sum << rq->nr_running) >
+			rq->avg.runnable_avg_period);
+
+}
+
+static inline bool is_light_task(struct task_struct *p)
+{
+#ifdef CONFIG_MTK_SCHED_CMP_POWER_AWARE_CONTROLLER
+	per_cpu(TASK_USGAE, task_cpu(p)) = p->se.avg.usage_avg_sum;
+	per_cpu(TASK_PERIOD, task_cpu(p)) = p->se.avg.runnable_avg_period;	
+#endif /* CONFIG_MTK_SCHED_CMP_POWER_AWARE_CONTROLLER */
+
+	/* A light task runs less than 25% in average */
+	return ((p->se.avg.usage_avg_sum << 2) < p->se.avg.runnable_avg_period);
+}
+
+
+static int check_pack_buddy(int cpu, struct task_struct *p)
+{
+	int buddy = cpu;//per_cpu(sd_pack_buddy, cpu);
+
+	/* No pack buddy for this CPU */
+	if (buddy == -1)
+		return false;
+
+	/*
+	 * If a task is waiting for running on the CPU which is its own buddy,
+	 * let the default behavior to look for a better CPU if available
+	 * The threshold has been set to 37.5%
+	 */
+//	if ((buddy == cpu)
+//	 && ((p->se.avg.usage_avg_sum << 3) < (p->se.avg.runnable_avg_sum * 5)))
+//		return false;
+
+	/* buddy is not an allowed CPU */
+	if (!cpumask_test_cpu(buddy, tsk_cpus_allowed(p)))
+		return false;
+
+	/*
+	 * If the task is a small one and the buddy is not overloaded,
+	 * we use buddy cpu
+	 */
+	 if (!is_light_task(p) || is_buddy_busy(buddy))
+		return false;
+
+	return true;
+}
+
+
+#endif /* CONFIG_MTK_SCHED_CMP_PACK_SMALL_TASK */
 
 #if BITS_PER_LONG == 32
 # define WMULT_CONST	(~0UL)
@@ -658,8 +881,10 @@ static u64 sched_vslice(struct cfs_rq *cfs_rq, struct sched_entity *se)
 	return calc_delta_fair(sched_slice(cfs_rq, se), se);
 }
 
+#ifdef CONFIG_MTK_SCHED_CMP
 #ifdef CONFIG_SMP
 static inline void __update_task_entity_contrib(struct sched_entity *se);
+static long __update_task_entity_ratio(struct sched_entity *se);
 
 /* Give new task start runnable values to heavy its load in infant time */
 void init_task_runnable_average(struct task_struct *p)
@@ -671,11 +896,23 @@ void init_task_runnable_average(struct task_struct *p)
 	p->se.avg.runnable_avg_sum = slice;
 	p->se.avg.runnable_avg_period = slice;
 	__update_task_entity_contrib(&p->se);
+
+	/* usage_avg_sum & load_avg_ratio are based on Linaro 12.11. */
+	p->se.avg.usage_avg_sum = slice;
+	__update_task_entity_ratio(&p->se);
+
+	trace_sched_task_entity_avg(p, &p->se.avg);
 }
-#else
+#else /* !CONFIG_SMP */
 void init_task_runnable_average(struct task_struct *p)
 {
 }
+#endif
+#endif
+
+#ifndef CONFIG_MTK_SCHED_CMP
+static void update_cfs_load(struct cfs_rq *cfs_rq, int global_update);
+static void update_cfs_shares(struct cfs_rq *cfs_rq);
 #endif
 
 /*
@@ -698,8 +935,10 @@ __update_curr(struct cfs_rq *cfs_rq, struct sched_entity *curr,
 	curr->vruntime += delta_exec_weighted;
 	update_min_vruntime(cfs_rq);
 
+#ifndef CONFIG_MTK_SCHED_CMP
 #if defined CONFIG_SMP && defined CONFIG_FAIR_GROUP_SCHED
 	cfs_rq->load_unacc_exec_time += delta_exec;
+#endif
 #endif
 }
 
@@ -798,870 +1037,6 @@ update_stats_curr_start(struct cfs_rq *cfs_rq, struct sched_entity *se)
  * Scheduling class queueing methods:
  */
 
-#ifdef CONFIG_NUMA_BALANCING
-/*
- * numa task sample period in ms
- */
-unsigned int sysctl_numa_balancing_scan_period_min = 100;
-unsigned int sysctl_numa_balancing_scan_period_max = 100*50;
-unsigned int sysctl_numa_balancing_scan_period_reset = 100*600;
-
-/* Portion of address space to scan in MB */
-unsigned int sysctl_numa_balancing_scan_size = 256;
-
-/* Scan @scan_size MB every @scan_period after an initial @scan_delay in ms */
-unsigned int sysctl_numa_balancing_scan_delay = 1000;
-
-static unsigned int task_nr_scan_windows(struct task_struct *p)
-{
-	unsigned long rss = 0;
-	unsigned long nr_scan_pages;
-
-	/*
-	 * Calculations based on RSS as non-present and empty pages are skipped
-	 * by the PTE scanner and NUMA hinting faults should be trapped based
-	 * on resident pages
-	 */
-	nr_scan_pages = sysctl_numa_balancing_scan_size << (20 - PAGE_SHIFT);
-	rss = get_mm_rss(p->mm);
-	if (!rss)
-		rss = nr_scan_pages;
-
-	rss = round_up(rss, nr_scan_pages);
-	return rss / nr_scan_pages;
-}
-
-/* For sanitys sake, never scan more PTEs than MAX_SCAN_WINDOW MB/sec. */
-#define MAX_SCAN_WINDOW 2560
-
-static unsigned int task_scan_min(struct task_struct *p)
-{
-	unsigned int scan, floor;
-	unsigned int windows = 1;
-
-	if (sysctl_numa_balancing_scan_size < MAX_SCAN_WINDOW)
-		windows = MAX_SCAN_WINDOW / sysctl_numa_balancing_scan_size;
-	floor = 1000 / windows;
-
-	scan = sysctl_numa_balancing_scan_period_min / task_nr_scan_windows(p);
-	return max_t(unsigned int, floor, scan);
-}
-
-static unsigned int task_scan_max(struct task_struct *p)
-{
-	unsigned int smin = task_scan_min(p);
-	unsigned int smax;
-
-	/* Watch for min being lower than max due to floor calculations */
-	smax = sysctl_numa_balancing_scan_period_max / task_nr_scan_windows(p);
-	return max(smin, smax);
-}
-
-/*
- * Once a preferred node is selected the scheduler balancer will prefer moving
- * a task to that node for sysctl_numa_balancing_settle_count number of PTE
- * scans. This will give the process the chance to accumulate more faults on
- * the preferred node but still allow the scheduler to move the task again if
- * the nodes CPUs are overloaded.
- */
-unsigned int sysctl_numa_balancing_settle_count __read_mostly = 4;
-
-static void account_numa_enqueue(struct rq *rq, struct task_struct *p)
-{
-	rq->nr_numa_running += (p->numa_preferred_nid != -1);
-	rq->nr_preferred_running += (p->numa_preferred_nid == task_node(p));
-}
-
-static void account_numa_dequeue(struct rq *rq, struct task_struct *p)
-{
-	rq->nr_numa_running -= (p->numa_preferred_nid != -1);
-	rq->nr_preferred_running -= (p->numa_preferred_nid == task_node(p));
-}
-
-struct numa_group {
-	atomic_t refcount;
-
-	spinlock_t lock; /* nr_tasks, tasks */
-	int nr_tasks;
-	pid_t gid;
-	struct list_head task_list;
-
-	struct rcu_head rcu;
-	atomic_long_t total_faults;
-	atomic_long_t faults[0];
-};
-
-pid_t task_numa_group_id(struct task_struct *p)
-{
-	return p->numa_group ? p->numa_group->gid : 0;
-}
-
-static inline int task_faults_idx(int nid, int priv)
-{
-	return 2 * nid + priv;
-}
-
-static inline unsigned long task_faults(struct task_struct *p, int nid)
-{
-	if (!p->numa_faults)
-		return 0;
-
-	return p->numa_faults[task_faults_idx(nid, 0)] +
-		p->numa_faults[task_faults_idx(nid, 1)];
-}
-
-static inline unsigned long group_faults(struct task_struct *p, int nid)
-{
-	if (!p->numa_group)
-		return 0;
-
-	return atomic_long_read(&p->numa_group->faults[2*nid]) +
-	       atomic_long_read(&p->numa_group->faults[2*nid+1]);
-}
-
-/*
- * These return the fraction of accesses done by a particular task, or
- * task group, on a particular numa node.  The group weight is given a
- * larger multiplier, in order to group tasks together that are almost
- * evenly spread out between numa nodes.
- */
-static inline unsigned long task_weight(struct task_struct *p, int nid)
-{
-	unsigned long total_faults;
-
-	if (!p->numa_faults)
-		return 0;
-
-	total_faults = p->total_numa_faults;
-
-	if (!total_faults)
-		return 0;
-
-	return 1000 * task_faults(p, nid) / total_faults;
-}
-
-static inline unsigned long group_weight(struct task_struct *p, int nid)
-{
-	unsigned long total_faults;
-
-	if (!p->numa_group)
-		return 0;
-
-	total_faults = atomic_long_read(&p->numa_group->total_faults);
-
-	if (!total_faults)
-		return 0;
-
-	return 1000 * group_faults(p, nid) / total_faults;
-}
-
-static unsigned long weighted_cpuload(const int cpu);
-static unsigned long source_load(int cpu, int type);
-static unsigned long target_load(int cpu, int type);
-static unsigned long power_of(int cpu);
-static long effective_load(struct task_group *tg, int cpu, long wl, long wg);
-
-/* Cached statistics for all CPUs within a node */
-struct numa_stats {
-	unsigned long nr_running;
-	unsigned long load;
-
-	/* Total compute capacity of CPUs on a node */
-	unsigned long power;
-
-	/* Approximate capacity in terms of runnable tasks on a node */
-	unsigned long capacity;
-	int has_capacity;
-};
-
-/*
- * XXX borrowed from update_sg_lb_stats
- */
-static void update_numa_stats(struct numa_stats *ns, int nid)
-{
-	int cpu;
-
-	memset(ns, 0, sizeof(*ns));
-	for_each_cpu(cpu, cpumask_of_node(nid)) {
-		struct rq *rq = cpu_rq(cpu);
-
-		ns->nr_running += rq->nr_running;
-		ns->load += weighted_cpuload(cpu);
-		ns->power += power_of(cpu);
-	}
-
-	ns->load = (ns->load * SCHED_POWER_SCALE) / ns->power;
-	ns->capacity = DIV_ROUND_CLOSEST(ns->power, SCHED_POWER_SCALE);
-	ns->has_capacity = (ns->nr_running < ns->capacity);
-}
-
-struct task_numa_env {
-	struct task_struct *p;
-
-	int src_cpu, src_nid;
-	int dst_cpu, dst_nid;
-
-	struct numa_stats src_stats, dst_stats;
-
-	int imbalance_pct, idx;
-
-	struct task_struct *best_task;
-	long best_imp;
-	int best_cpu;
-};
-
-static void task_numa_assign(struct task_numa_env *env,
-			     struct task_struct *p, long imp)
-{
-	if (env->best_task)
-		put_task_struct(env->best_task);
-	if (p)
-		get_task_struct(p);
-
-	env->best_task = p;
-	env->best_imp = imp;
-	env->best_cpu = env->dst_cpu;
-}
-
-/*
- * This checks if the overall compute and NUMA accesses of the system would
- * be improved if the source tasks was migrated to the target dst_cpu taking
- * into account that it might be best if task running on the dst_cpu should
- * be exchanged with the source task
- */
-static void task_numa_compare(struct task_numa_env *env,
-			      long taskimp, long groupimp)
-{
-	struct rq *src_rq = cpu_rq(env->src_cpu);
-	struct rq *dst_rq = cpu_rq(env->dst_cpu);
-	struct task_struct *cur;
-	long dst_load, src_load;
-	long load;
-	long imp = (groupimp > 0) ? groupimp : taskimp;
-
-	rcu_read_lock();
-	cur = ACCESS_ONCE(dst_rq->curr);
-	if (cur->pid == 0) /* idle */
-		cur = NULL;
-
-	/*
-	 * "imp" is the fault differential for the source task between the
-	 * source and destination node. Calculate the total differential for
-	 * the source task and potential destination task. The more negative
-	 * the value is, the more rmeote accesses that would be expected to
-	 * be incurred if the tasks were swapped.
-	 */
-	if (cur) {
-		/* Skip this swap candidate if cannot move to the source cpu */
-		if (!cpumask_test_cpu(env->src_cpu, tsk_cpus_allowed(cur)))
-			goto unlock;
-
-		/*
-		 * If dst and source tasks are in the same NUMA group, or not
-		 * in any group then look only at task weights.
-		 */
-		if (cur->numa_group == env->p->numa_group) {
-			imp = taskimp + task_weight(cur, env->src_nid) -
-			      task_weight(cur, env->dst_nid);
-			/*
-			 * Add some hysteresis to prevent swapping the
-			 * tasks within a group over tiny differences.
-			 */
-			if (cur->numa_group)
-				imp -= imp/16;
-		} else {
-			/*
-			 * Compare the group weights. If a task is all by
-			 * itself (not part of a group), use the task weight
-			 * instead.
-			 */
-			if (env->p->numa_group)
-				imp = groupimp;
-			else
-				imp = taskimp;
-
-			if (cur->numa_group)
-				imp += group_weight(cur, env->src_nid) -
-				       group_weight(cur, env->dst_nid);
-			else
-				imp += task_weight(cur, env->src_nid) -
-				       task_weight(cur, env->dst_nid);
-		}
-	}
-
-	if (imp < env->best_imp)
-		goto unlock;
-
-	if (!cur) {
-		/* Is there capacity at our destination? */
-		if (env->src_stats.has_capacity &&
-		    !env->dst_stats.has_capacity)
-			goto unlock;
-
-		goto balance;
-	}
-
-	/* Balance doesn't matter much if we're running a task per cpu */
-	if (src_rq->nr_running == 1 && dst_rq->nr_running == 1)
-		goto assign;
-
-	/*
-	 * In the overloaded case, try and keep the load balanced.
-	 */
-balance:
-	dst_load = env->dst_stats.load;
-	src_load = env->src_stats.load;
-
-	/* XXX missing power terms */
-	load = task_h_load(env->p);
-	dst_load += load;
-	src_load -= load;
-
-	if (cur) {
-		load = task_h_load(cur);
-		dst_load -= load;
-		src_load += load;
-	}
-
-	/* make src_load the smaller */
-	if (dst_load < src_load)
-		swap(dst_load, src_load);
-
-	if (src_load * env->imbalance_pct < dst_load * 100)
-		goto unlock;
-
-assign:
-	task_numa_assign(env, cur, imp);
-unlock:
-	rcu_read_unlock();
-}
-
-static void task_numa_find_cpu(struct task_numa_env *env,
-				long taskimp, long groupimp)
-{
-	int cpu;
-
-	for_each_cpu(cpu, cpumask_of_node(env->dst_nid)) {
-		/* Skip this CPU if the source task cannot migrate */
-		if (!cpumask_test_cpu(cpu, tsk_cpus_allowed(env->p)))
-			continue;
-
-		env->dst_cpu = cpu;
-		task_numa_compare(env, taskimp, groupimp);
-	}
-}
-
-static int task_numa_migrate(struct task_struct *p)
-{
-	struct task_numa_env env = {
-		.p = p,
-
-		.src_cpu = task_cpu(p),
-		.src_nid = task_node(p),
-
-		.imbalance_pct = 112,
-
-		.best_task = NULL,
-		.best_imp = 0,
-		.best_cpu = -1
-	};
-	struct sched_domain *sd;
-	unsigned long taskweight, groupweight;
-	int nid, ret;
-	long taskimp, groupimp;
-
-	/*
-	 * Pick the lowest SD_NUMA domain, as that would have the smallest
-	 * imbalance and would be the first to start moving tasks about.
-	 *
-	 * And we want to avoid any moving of tasks about, as that would create
-	 * random movement of tasks -- counter the numa conditions we're trying
-	 * to satisfy here.
-	 */
-	rcu_read_lock();
-	sd = rcu_dereference(per_cpu(sd_numa, env.src_cpu));
-	env.imbalance_pct = 100 + (sd->imbalance_pct - 100) / 2;
-	rcu_read_unlock();
-
-	taskweight = task_weight(p, env.src_nid);
-	groupweight = group_weight(p, env.src_nid);
-	update_numa_stats(&env.src_stats, env.src_nid);
-	env.dst_nid = p->numa_preferred_nid;
-	taskimp = task_weight(p, env.dst_nid) - taskweight;
-	groupimp = group_weight(p, env.dst_nid) - groupweight;
-	update_numa_stats(&env.dst_stats, env.dst_nid);
-
-	/* If the preferred nid has capacity, try to use it. */
-	if (env.dst_stats.has_capacity)
-		task_numa_find_cpu(&env, taskimp, groupimp);
-
-	/* No space available on the preferred nid. Look elsewhere. */
-	if (env.best_cpu == -1) {
-		for_each_online_node(nid) {
-			if (nid == env.src_nid || nid == p->numa_preferred_nid)
-				continue;
-
-			/* Only consider nodes where both task and groups benefit */
-			taskimp = task_weight(p, nid) - taskweight;
-			groupimp = group_weight(p, nid) - groupweight;
-			if (taskimp < 0 && groupimp < 0)
-				continue;
-
-			env.dst_nid = nid;
-			update_numa_stats(&env.dst_stats, env.dst_nid);
-			task_numa_find_cpu(&env, taskimp, groupimp);
-		}
-	}
-
-	/* No better CPU than the current one was found. */
-	if (env.best_cpu == -1)
-		return -EAGAIN;
-
-	sched_setnuma(p, env.dst_nid);
-
-	if (env.best_task == NULL) {
-		int ret = migrate_task_to(p, env.best_cpu);
-		return ret;
-	}
-
-	ret = migrate_swap(p, env.best_task);
-	put_task_struct(env.best_task);
-	return ret;
-}
-
-/* Attempt to migrate a task to a CPU on the preferred node. */
-static void numa_migrate_preferred(struct task_struct *p)
-{
-	/* Success if task is already running on preferred CPU */
-	p->numa_migrate_retry = 0;
-	if (cpu_to_node(task_cpu(p)) == p->numa_preferred_nid) {
-		/*
-		 * If migration is temporarily disabled due to a task migration
-		 * then re-enable it now as the task is running on its
-		 * preferred node and memory should migrate locally
-		 */
-		if (!p->numa_migrate_seq)
-			p->numa_migrate_seq++;
-		return;
-	}
-
-	/* This task has no NUMA fault statistics yet */
-	if (unlikely(p->numa_preferred_nid == -1))
-		return;
-
-	/* Otherwise, try migrate to a CPU on the preferred node */
-	if (task_numa_migrate(p) != 0)
-		p->numa_migrate_retry = jiffies + HZ*5;
-}
-
-static void task_numa_placement(struct task_struct *p)
-{
-	int seq = ACCESS_ONCE(p->mm->numa_scan_seq);
-
-	if (p->numa_scan_seq == seq)
-		return;
-	p->numa_scan_seq = seq;
-
-	/* If the task is part of a group prevent parallel updates to group stats */
-	if (p->numa_group) {
-		group_lock = &p->numa_group->lock;
-		spin_lock(group_lock);
-	}
-
-	/* Find the node with the highest number of faults */
-	for_each_online_node(nid) {
-		unsigned long faults = 0, group_faults = 0;
-		int priv, i;
-
-		for (priv = 0; priv < 2; priv++) {
-			long diff;
-
-			i = task_faults_idx(nid, priv);
-			diff = -p->numa_faults[i];
-
-			/* Decay existing window, copy faults since last scan */
-			p->numa_faults[i] >>= 1;
-			p->numa_faults[i] += p->numa_faults_buffer[i];
-			p->numa_faults_buffer[i] = 0;
-
-			faults += p->numa_faults[i];
-			diff += p->numa_faults[i];
-			p->total_numa_faults += diff;
-			if (p->numa_group) {
-				/* safe because we can only change our own group */
-				atomic_long_add(diff, &p->numa_group->faults[i]);
-				atomic_long_add(diff, &p->numa_group->total_faults);
-				group_faults += atomic_long_read(&p->numa_group->faults[i]);
-			}
-		}
-
-		if (faults > max_faults) {
-			max_faults = faults;
-			max_nid = nid;
-		}
-
-		if (group_faults > max_group_faults) {
-			max_group_faults = group_faults;
-			max_group_nid = nid;
-		}
-	}
-
-	if (p->numa_group) {
-		/*
-		 * If the preferred task and group nids are different,
-		 * iterate over the nodes again to find the best place.
-		 */
-		if (max_nid != max_group_nid) {
-			unsigned long weight, max_weight = 0;
-
-			for_each_online_node(nid) {
-				weight = task_weight(p, nid) + group_weight(p, nid);
-				if (weight > max_weight) {
-					max_weight = weight;
-					max_nid = nid;
-				}
-			}
-		}
-
-		spin_unlock(group_lock);
-	}
-
-	/* Preferred node as the node with the most faults */
-	if (max_faults && max_nid != p->numa_preferred_nid) {
-		/* Update the preferred nid and migrate task if possible */
-		sched_setnuma(p, max_nid);
-		numa_migrate_preferred(p);
-	}
-}
-
-static inline int get_numa_group(struct numa_group *grp)
-{
-	return atomic_inc_not_zero(&grp->refcount);
-}
-
-static inline void put_numa_group(struct numa_group *grp)
-{
-	if (atomic_dec_and_test(&grp->refcount))
-		kfree_rcu(grp, rcu);
-}
-
-static void double_lock(spinlock_t *l1, spinlock_t *l2)
-{
-	if (l1 > l2)
-		swap(l1, l2);
-
-	spin_lock(l1);
-	spin_lock_nested(l2, SINGLE_DEPTH_NESTING);
-}
-
-static void task_numa_group(struct task_struct *p, int cpupid)
-{
-	struct numa_group *grp, *my_grp;
-	struct task_struct *tsk;
-	bool join = false;
-	int cpu = cpupid_to_cpu(cpupid);
-	int i;
-
-	if (unlikely(!p->numa_group)) {
-		unsigned int size = sizeof(struct numa_group) +
-				    2*nr_node_ids*sizeof(atomic_long_t);
-
-		grp = kzalloc(size, GFP_KERNEL | __GFP_NOWARN);
-		if (!grp)
-			return;
-
-		atomic_set(&grp->refcount, 1);
-		spin_lock_init(&grp->lock);
-		INIT_LIST_HEAD(&grp->task_list);
-		grp->gid = p->pid;
-
-		for (i = 0; i < 2*nr_node_ids; i++)
-			atomic_long_set(&grp->faults[i], p->numa_faults[i]);
-
-		atomic_long_set(&grp->total_faults, p->total_numa_faults);
-
-		list_add(&p->numa_entry, &grp->task_list);
-		grp->nr_tasks++;
-		rcu_assign_pointer(p->numa_group, grp);
-	}
-
-	rcu_read_lock();
-	tsk = ACCESS_ONCE(cpu_rq(cpu)->curr);
-
-	if (!cpupid_match_pid(tsk, cpupid))
-		goto unlock;
-
-	grp = rcu_dereference(tsk->numa_group);
-	if (!grp)
-		goto unlock;
-
-	my_grp = p->numa_group;
-	if (grp == my_grp)
-		goto unlock;
-
-	/*
-	 * Only join the other group if its bigger; if we're the bigger group,
-	 * the other task will join us.
-	 */
-	if (my_grp->nr_tasks > grp->nr_tasks)
-		goto unlock;
-
-	/*
-	 * Tie-break on the grp address.
-	 */
-	if (my_grp->nr_tasks == grp->nr_tasks && my_grp > grp)
-		goto unlock;
-
-	if (!get_numa_group(grp))
-		goto unlock;
-
-	join = true;
-
-unlock:
-	rcu_read_unlock();
-
-	if (!join)
-		return;
-
-	for (i = 0; i < 2*nr_node_ids; i++) {
-		atomic_long_sub(p->numa_faults[i], &my_grp->faults[i]);
-		atomic_long_add(p->numa_faults[i], &grp->faults[i]);
-	}
-	atomic_long_sub(p->total_numa_faults, &my_grp->total_faults);
-	atomic_long_add(p->total_numa_faults, &grp->total_faults);
-
-	double_lock(&my_grp->lock, &grp->lock);
-
-	list_move(&p->numa_entry, &grp->task_list);
-	my_grp->nr_tasks--;
-	grp->nr_tasks++;
-
-	spin_unlock(&my_grp->lock);
-	spin_unlock(&grp->lock);
-
-	rcu_assign_pointer(p->numa_group, grp);
-
-	put_numa_group(my_grp);
-}
-
-void task_numa_free(struct task_struct *p)
-{
-	struct numa_group *grp = p->numa_group;
-	int i;
-	void *numa_faults = p->numa_faults;
-
-	if (grp) {
-		for (i = 0; i < 2*nr_node_ids; i++)
-			atomic_long_sub(p->numa_faults[i], &grp->faults[i]);
-
-		atomic_long_sub(p->total_numa_faults, &grp->total_faults);
-
-		spin_lock(&grp->lock);
-		list_del(&p->numa_entry);
-		grp->nr_tasks--;
-		spin_unlock(&grp->lock);
-		rcu_assign_pointer(p->numa_group, NULL);
-		put_numa_group(grp);
-	}
-
-	p->numa_faults = NULL;
-	p->numa_faults_buffer = NULL;
-	kfree(numa_faults);
-}
-
-/*
- * Got a PROT_NONE fault for a page on @node.
- */
-void task_numa_fault(int node, int pages, bool migrated)
-{
-	struct task_struct *p = current;
-
-	if (!sched_feat_numa(NUMA))
-		return;
-
-	/* FIXME: Allocate task-specific structure for placement policy here */
-
-	/*
-	 * If pages are properly placed (did not migrate) then scan slower.
-	 * This is reset periodically in case of phase changes
-	 */
-        if (!migrated)
-		p->numa_scan_period = min(sysctl_numa_balancing_scan_period_max,
-			p->numa_scan_period + jiffies_to_msecs(10));
-
-	task_numa_placement(p);
-}
-
-static void reset_ptenuma_scan(struct task_struct *p)
-{
-	ACCESS_ONCE(p->mm->numa_scan_seq)++;
-	p->mm->numa_scan_offset = 0;
-}
-
-/*
- * The expensive part of numa migration is done from task_work context.
- * Triggered from task_tick_numa().
- */
-void task_numa_work(struct callback_head *work)
-{
-	unsigned long migrate, next_scan, now = jiffies;
-	struct task_struct *p = current;
-	struct mm_struct *mm = p->mm;
-	struct vm_area_struct *vma;
-	unsigned long start, end;
-	long pages;
-
-	WARN_ON_ONCE(p != container_of(work, struct task_struct, numa_work));
-
-	work->next = work; /* protect against double add */
-	/*
-	 * Who cares about NUMA placement when they're dying.
-	 *
-	 * NOTE: make sure not to dereference p->mm before this check,
-	 * exit_task_work() happens _after_ exit_mm() so we could be called
-	 * without p->mm even though we still had it when we enqueued this
-	 * work.
-	 */
-	if (p->flags & PF_EXITING)
-		return;
-
-	/*
-	 * Reset the scan period if enough time has gone by. Objective is that
-	 * scanning will be reduced if pages are properly placed. As tasks
-	 * can enter different phases this needs to be re-examined. Lacking
-	 * proper tracking of reference behaviour, this blunt hammer is used.
-	 */
-	migrate = mm->numa_next_reset;
-	if (time_after(now, migrate)) {
-		p->numa_scan_period = sysctl_numa_balancing_scan_period_min;
-		next_scan = now + msecs_to_jiffies(sysctl_numa_balancing_scan_period_reset);
-		xchg(&mm->numa_next_reset, next_scan);
-	}
-
-	/*
-	 * Enforce maximal scan/migration frequency..
-	 */
-	migrate = mm->numa_next_scan;
-	if (time_before(now, migrate))
-		return;
-
-	if (p->numa_scan_period == 0)
-		p->numa_scan_period = sysctl_numa_balancing_scan_period_min;
-
-	next_scan = now + msecs_to_jiffies(p->numa_scan_period);
-	if (cmpxchg(&mm->numa_next_scan, migrate, next_scan) != migrate)
-		return;
-
-	/*
-	 * Do not set pte_numa if the current running node is rate-limited.
-	 * This loses statistics on the fault but if we are unwilling to
-	 * migrate to this node, it is less likely we can do useful work
-	 */
-	if (migrate_ratelimited(numa_node_id()))
-		return;
-
-	start = mm->numa_scan_offset;
-	pages = sysctl_numa_balancing_scan_size;
-	pages <<= 20 - PAGE_SHIFT; /* MB in pages */
-	if (!pages)
-		return;
-
-	down_read(&mm->mmap_sem);
-	vma = find_vma(mm, start);
-	if (!vma) {
-		reset_ptenuma_scan(p);
-		start = 0;
-		vma = mm->mmap;
-	}
-	for (; vma; vma = vma->vm_next) {
-		if (!vma_migratable(vma))
-			continue;
-
-		/* Skip small VMAs. They are not likely to be of relevance */
-		if (((vma->vm_end - vma->vm_start) >> PAGE_SHIFT) < HPAGE_PMD_NR)
-			continue;
-
-		/*
-		 * Skip inaccessible VMAs to avoid any confusion between
-		 * PROT_NONE and NUMA hinting ptes
-		 */
-		if (!(vma->vm_flags & (VM_READ | VM_EXEC | VM_WRITE)))
-			continue;
-
-		do {
-			start = max(start, vma->vm_start);
-			end = ALIGN(start + (pages << PAGE_SHIFT), HPAGE_SIZE);
-			end = min(end, vma->vm_end);
-			pages -= change_prot_numa(vma, start, end);
-
-			start = end;
-			if (pages <= 0)
-				goto out;
-		} while (end != vma->vm_end);
-	}
-
-out:
-	/*
-	 * It is possible to reach the end of the VMA list but the last few VMAs are
-	 * not guaranteed to the vma_migratable. If they are not, we would find the
-	 * !migratable VMA on the next scan but not reset the scanner to the start
-	 * so check it now.
-	 */
-	if (vma)
-		mm->numa_scan_offset = start;
-	else
-		reset_ptenuma_scan(p);
-	up_read(&mm->mmap_sem);
-}
-
-/*
- * Drive the periodic memory faults..
- */
-void task_tick_numa(struct rq *rq, struct task_struct *curr)
-{
-	struct callback_head *work = &curr->numa_work;
-	u64 period, now;
-
-	/*
-	 * We don't care about NUMA placement if we don't have memory.
-	 */
-	if (!curr->mm || (curr->flags & PF_EXITING) || work->next != work)
-		return;
-
-	/*
-	 * Using runtime rather than walltime has the dual advantage that
-	 * we (mostly) drive the selection from busy threads and that the
-	 * task needs to have done some actual work before we bother with
-	 * NUMA placement.
-	 */
-	now = curr->se.sum_exec_runtime;
-	period = (u64)curr->numa_scan_period * NSEC_PER_MSEC;
-
-	if (now - curr->node_stamp > period) {
-		if (!curr->node_stamp)
-			curr->numa_scan_period = sysctl_numa_balancing_scan_period_min;
-		curr->node_stamp = now;
-
-		if (!time_before(jiffies, curr->mm->numa_next_scan)) {
-			init_task_work(work, task_numa_work); /* TODO: move this into sched_fork() */
-			task_work_add(curr, work, true);
-		}
-	}
-}
-#else
-static void task_tick_numa(struct rq *rq, struct task_struct *curr)
-{
-}
-
-static inline void account_numa_enqueue(struct rq *rq, struct task_struct *p)
-{
-}
-
-static inline void account_numa_dequeue(struct rq *rq, struct task_struct *p)
-{
-}
-#endif /* CONFIG_NUMA_BALANCING */
-
 static void
 account_entity_enqueue(struct cfs_rq *cfs_rq, struct sched_entity *se)
 {
@@ -1669,12 +1044,8 @@ account_entity_enqueue(struct cfs_rq *cfs_rq, struct sched_entity *se)
 	if (!parent_entity(se))
 		update_load_add(&rq_of(cfs_rq)->load, se->load.weight);
 #ifdef CONFIG_SMP
-	if (entity_is_task(se)) {
-		struct rq *rq = rq_of(cfs_rq);
-
-		account_numa_enqueue(rq, task_of(se));
-		list_add(&se->group_node, &rq->cfs_tasks);
-	}
+	if (entity_is_task(se))
+		list_add(&se->group_node, &rq_of(cfs_rq)->cfs_tasks);
 #endif
 	cfs_rq->nr_running++;
 }
@@ -1685,17 +1056,25 @@ account_entity_dequeue(struct cfs_rq *cfs_rq, struct sched_entity *se)
 	update_load_sub(&cfs_rq->load, se->load.weight);
 	if (!parent_entity(se))
 		update_load_sub(&rq_of(cfs_rq)->load, se->load.weight);
-	if (entity_is_task(se)) {
-		account_numa_dequeue(rq_of(cfs_rq), task_of(se));
+	if (entity_is_task(se))
 		list_del_init(&se->group_node);
-	}
 	cfs_rq->nr_running--;
 }
 
 #ifdef CONFIG_FAIR_GROUP_SCHED
+/*
+ * keep prototype declairation for clean integration.
+ *
+ * 82958366 sched: Replace update_shares weight distribution...
+ */
 /* we need this in update_cfs_load and load-balance functions below */
 static inline int throttled_hierarchy(struct cfs_rq *cfs_rq);
 # ifdef CONFIG_SMP
+#  ifdef CONFIG_MTK_SCHED_CMP
+static inline void update_cfs_load(struct cfs_rq *cfs_rq, int global_update)
+{
+}
+#  else
 static void update_cfs_rq_load_contribution(struct cfs_rq *cfs_rq,
 					    int global_update)
 {
@@ -1758,6 +1137,7 @@ static void update_cfs_load(struct cfs_rq *cfs_rq, int global_update)
 	if (!cfs_rq->curr && !cfs_rq->nr_running && !cfs_rq->load_avg)
 		list_del_leaf_cfs_rq(cfs_rq);
 }
+#  endif /* CONFIG_MTK_SCHED_CMP */ 
 
 static inline long calc_tg_weight(struct task_group *tg, struct cfs_rq *cfs_rq)
 {
@@ -1768,8 +1148,13 @@ static inline long calc_tg_weight(struct task_group *tg, struct cfs_rq *cfs_rq)
 	 * to gain a more accurate current total weight. See
 	 * update_cfs_rq_load_contribution().
 	 */
+#  ifdef CONFIG_MTK_SCHED_CMP
+	tg_weight = atomic_long_read(&tg->load_avg);
+	tg_weight -= cfs_rq->tg_load_contrib;
+#  else
 	tg_weight = atomic_read(&tg->load_weight);
 	tg_weight -= cfs_rq->load_contribution;
+#  endif
 	tg_weight += cfs_rq->load.weight;
 
 	return tg_weight;
@@ -1794,6 +1179,11 @@ static long calc_cfs_shares(struct cfs_rq *cfs_rq, struct task_group *tg)
 	return shares;
 }
 
+#  ifdef CONFIG_MTK_SCHED_CMP
+static inline void update_entity_shares_tick(struct cfs_rq *cfs_rq)
+{
+}
+#  else
 static void update_entity_shares_tick(struct cfs_rq *cfs_rq)
 {
 	if (cfs_rq->load_unacc_exec_time > sysctl_sched_shares_window) {
@@ -1801,6 +1191,7 @@ static void update_entity_shares_tick(struct cfs_rq *cfs_rq)
 		update_cfs_shares(cfs_rq);
 	}
 }
+#  endif
 # else /* CONFIG_SMP */
 static void update_cfs_load(struct cfs_rq *cfs_rq, int global_update)
 {
@@ -1863,7 +1254,8 @@ static inline void update_entity_shares_tick(struct cfs_rq *cfs_rq)
 }
 #endif /* CONFIG_FAIR_GROUP_SCHED */
 
-#ifdef CONFIG_SMP
+#if defined(CONFIG_MTK_SCHED_CMP) && \
+    defined(CONFIG_SMP)
 /*
  * We choose a half-life close to 1 scheduling period.
  * Note: The tables below are dependent on this value.
@@ -1981,9 +1373,9 @@ static u32 __compute_runnable_contrib(u64 n)
  *   load_avg = u_0` + y*(u_0 + u_1*y + u_2*y^2 + ... )
  *            = u_0 + u_1*y + u_2*y^2 + ... [re-labeling u_i --> u_{i+1}]
  */
-static __always_inline int __update_entity_runnable_avg(u64 now,
-							struct sched_avg *sa,
-							int runnable)
+static __always_inline int __update_entity_avg(u64 now,
+					       struct sched_avg *sa,
+					       int runnable, int running)
 {
 	u64 delta, periods;
 	u32 runnable_contrib;
@@ -2022,6 +1414,8 @@ static __always_inline int __update_entity_runnable_avg(u64 now,
 		delta_w = 1024 - delta_w;
 		if (runnable)
 			sa->runnable_avg_sum += delta_w;
+		if (running)
+			sa->usage_avg_sum    += delta_w;
 		sa->runnable_avg_period += delta_w;
 
 		delta -= delta_w;
@@ -2032,6 +1426,8 @@ static __always_inline int __update_entity_runnable_avg(u64 now,
 
 		sa->runnable_avg_sum = decay_load(sa->runnable_avg_sum,
 						  periods + 1);
+		sa->usage_avg_sum    = decay_load(sa->usage_avg_sum,
+						  periods + 1);
 		sa->runnable_avg_period = decay_load(sa->runnable_avg_period,
 						     periods + 1);
 
@@ -2039,12 +1435,16 @@ static __always_inline int __update_entity_runnable_avg(u64 now,
 		runnable_contrib = __compute_runnable_contrib(periods);
 		if (runnable)
 			sa->runnable_avg_sum += runnable_contrib;
+		if (running)
+			sa->usage_avg_sum    += runnable_contrib;
 		sa->runnable_avg_period += runnable_contrib;
 	}
 
 	/* Remainder of delta accrued against u_0` */
 	if (runnable)
 		sa->runnable_avg_sum += delta;
+	if (running)
+		sa->usage_avg_sum    += delta;
 	sa->runnable_avg_period += delta;
 
 	return decayed;
@@ -2071,13 +1471,10 @@ static inline void __update_cfs_rq_tg_load_contrib(struct cfs_rq *cfs_rq,
 						 int force_update)
 {
 	struct task_group *tg = cfs_rq->tg;
-	s64 tg_contrib;
+	long tg_contrib;
 
 	tg_contrib = cfs_rq->runnable_load_avg + cfs_rq->blocked_load_avg;
 	tg_contrib -= cfs_rq->tg_load_contrib;
-
-	if (!tg_contrib)
-		return;
 
 	if (force_update || abs(tg_contrib) > cfs_rq->tg_load_contrib / 8) {
 		atomic_long_add(tg_contrib, &tg->load_avg);
@@ -2115,8 +1512,8 @@ static inline void __update_group_entity_contrib(struct sched_entity *se)
 	u64 contrib;
 
 	contrib = cfs_rq->tg_load_contrib * tg->shares;
-	se->avg.load_avg_contrib = div64_u64(contrib,
-					     atomic64_read(&tg->load_avg) + 1);
+	se->avg.load_avg_contrib = div_u64(contrib,
+				     atomic_long_read(&tg->load_avg) + 1);
 
 	/*
 	 * For group entities we need to compute a correction term in the case
@@ -2147,11 +1544,11 @@ static inline void __update_group_entity_contrib(struct sched_entity *se)
 		se->avg.load_avg_contrib >>= NICE_0_SHIFT;
 	}
 }
-#else
+#else 
 static inline void __update_cfs_rq_tg_load_contrib(struct cfs_rq *cfs_rq,
-						 int force_update) {}
+						   int force_update) {}
 static inline void __update_tg_runnable_avg(struct sched_avg *sa,
-						  struct cfs_rq *cfs_rq) {}
+					    struct cfs_rq *cfs_rq) {}
 static inline void __update_group_entity_contrib(struct sched_entity *se) {}
 #endif
 
@@ -2180,6 +1577,21 @@ static long __update_entity_load_avg_contrib(struct sched_entity *se)
 	return se->avg.load_avg_contrib - old_contrib;
 }
 
+/* usage_avg_sum & load_avg_ratio are based on Linaro 12.11. */
+#define MTK_RATIO_SCALE (1024)
+
+static long __update_task_entity_ratio(struct sched_entity *se)
+{
+	long old_ratio = se->avg.load_avg_ratio;
+	u32 ratio;
+
+	ratio = se->avg.runnable_avg_sum * scale_load_down(MTK_RATIO_SCALE);
+	ratio /= (se->avg.runnable_avg_period + 1);
+	se->avg.load_avg_ratio = scale_load(ratio);
+
+	return se->avg.load_avg_ratio - old_ratio;
+}
+
 static inline void subtract_blocked_load_contrib(struct cfs_rq *cfs_rq,
 						 long load_contrib)
 {
@@ -2191,12 +1603,75 @@ static inline void subtract_blocked_load_contrib(struct cfs_rq *cfs_rq,
 
 static inline u64 cfs_rq_clock_task(struct cfs_rq *cfs_rq);
 
+#ifdef CONFIG_MTK_SCHED_CMP_TGS
+int group_leader_is_empty(struct task_struct *p){
+
+	struct task_struct *tg = p->group_leader;
+
+	if (SIGNAL_GROUP_EXIT & p->signal->flags){
+	//	pr_warn("[%s] (0x%p/0x%p)(#%d/%s) leader: pid(%d) state(%d) exit_state(%d)signal_flags=%x p->signal->flags=%x group_exit_code=%x\n", __func__,
+	//	p, tg, get_nr_threads(p), thread_group_empty(p) ? "empty" : "not empty",
+	//	p->tgid, tg->state, tg->exit_state, tg->state, p->signal->flags, p->signal->group_exit_code);
+		return 1;
+	}	
+
+	// workaround debug codes
+	if(tg->state == 0x6b6b6b6b){
+	//	pr_warn("[%s] (0x%p/0x%p)(#%d/%s) leader: state(%d) exit_state(%d)\n", __func__,
+	//	p, tg, get_nr_threads(p), thread_group_empty(p) ? "empty" : "not empty",
+	//	tg->state, tg->exit_state);
+		return 1;
+	}
+	
+	return 0;
+}
+
+static inline void update_tg_info(struct cfs_rq *cfs_rq, struct sched_entity *se, long ratio_delta)
+{
+	struct task_struct *p = task_of(se);
+	struct task_struct *tg = p->group_leader;
+	int id;
+	unsigned long flags;
+
+	if (group_leader_is_empty(p))
+		return;
+
+	id = cluster_id(cfs_rq->rq->cpu);
+	raw_spin_lock_irqsave(&tg->thread_group_info_lock, flags);
+	tg->thread_group_info[id].load_avg_ratio += ratio_delta;
+	raw_spin_unlock_irqrestore(&tg->thread_group_info_lock, flags);
+
+#ifdef CONFIG_MT_SCHED_INFO
+	mt_sched_printf("update_tg_info %d:%s %d:%s %ld %ld %d %d %lu:%lu:%lu update",
+	   tg->pid, tg->comm, p->pid, p->comm, 
+	   se->avg.load_avg_ratio, ratio_delta,
+	   cfs_rq->rq->cpu, id,
+	   tg->thread_group_info[id].nr_running,
+	   tg->thread_group_info[id].cfs_nr_running,
+	   tg->thread_group_info[id].load_avg_ratio);
+/*
+	mt_sched_printf("update %d:%s %d:%s %ld %ld %d %d %lu %lu %lu, %lu %lu %lu",
+	   tg->pid, tg->comm, p->pid, p->comm,
+	   se->avg.load_avg_ratio, ratio_delta,
+	   id, cfs_rq->rq->cpu,
+	   tg->thread_group_info[0].nr_running,
+	   tg->thread_group_info[0].cfs_nr_running,
+	   tg->thread_group_info[0].load_avg_ratio,
+	   tg->thread_group_info[1].nr_running,
+	   tg->thread_group_info[1].cfs_nr_running,
+	   tg->thread_group_info[1].load_avg_ratio);
+*/
+#endif
+
+}
+#endif 
 /* Update a sched_entity's runnable average */
 static inline void update_entity_load_avg(struct sched_entity *se,
 					  int update_cfs_rq)
 {
 	struct cfs_rq *cfs_rq = cfs_rq_of(se);
 	long contrib_delta;
+	long ratio_delta = 0;
 	u64 now;
 
 	/*
@@ -2208,16 +1683,45 @@ static inline void update_entity_load_avg(struct sched_entity *se,
 	else
 		now = cfs_rq_clock_task(group_cfs_rq(se));
 
-	if (!__update_entity_runnable_avg(now, &se->avg, se->on_rq))
-		return;
+	if (!__update_entity_avg(now, &se->avg, se->on_rq, cfs_rq->curr == se)) {
+		if (entity_is_task(se)) {
+			ratio_delta = __update_task_entity_ratio(se);
+			trace_sched_task_entity_avg(task_of(se), &se->avg);
+		
+#ifdef CONFIG_MTK_SCHED_CMP_TGS
+			if (se->on_rq) {
+				update_tg_info(cfs_rq, se, ratio_delta);
+			}
+#endif
+			return;
+		}
+	}
 
 	contrib_delta = __update_entity_load_avg_contrib(se);
+	/* usage_avg_sum & load_avg_ratio are based on Linaro 12.11. */
+	if (entity_is_task(se)) {
+		ratio_delta = __update_task_entity_ratio(se);
+		/*
+		 * ratio is re-estimated just for entity of task; as 
+		 * for contrib, mark tracer here for task entity while
+		 * mining tg's at __update_group_entity_contrib().
+		 *
+		 * track running usage in passing.
+		 */
+		trace_sched_task_entity_avg(task_of(se), &se->avg);
+	}
 
 	if (!update_cfs_rq)
 		return;
 
-	if (se->on_rq)
+	if (se->on_rq) {
 		cfs_rq->runnable_load_avg += contrib_delta;
+#ifdef CONFIG_MTK_SCHED_CMP_TGS
+		if (entity_is_task(se)) {
+			update_tg_info(cfs_rq, se, ratio_delta);
+		}
+#endif
+	}
 	else
 		subtract_blocked_load_contrib(cfs_rq, -contrib_delta);
 }
@@ -2253,7 +1757,7 @@ static void update_cfs_rq_blocked_load(struct cfs_rq *cfs_rq, int force_update)
 
 static inline void update_rq_runnable_avg(struct rq *rq, int runnable)
 {
-	__update_entity_runnable_avg(rq->clock_task, &rq->avg, runnable);
+	__update_entity_avg(rq->clock_task, &rq->avg, runnable, runnable);
 	__update_tg_runnable_avg(&rq->avg, &rq->cfs);
 }
 
@@ -2287,6 +1791,9 @@ static inline void enqueue_entity_load_avg(struct cfs_rq *cfs_rq,
 			update_entity_load_avg(se, 0);
 			/* Indicate that we're now synchronized and on-rq */
 			se->avg.decay_count = 0;
+		} else {
+			if (entity_is_task(se))
+				trace_sched_task_entity_avg(task_of(se), &se->avg);
 		}
 		wakeup = 0;
 	} else {
@@ -2306,6 +1813,11 @@ static inline void enqueue_entity_load_avg(struct cfs_rq *cfs_rq,
 	}
 
 	cfs_rq->runnable_load_avg += se->avg.load_avg_contrib;
+#ifdef CONFIG_MTK_SCHED_CMP_TGS
+	if(entity_is_task(se)){
+		update_tg_info(cfs_rq, se, se->avg.load_avg_ratio);
+	}	
+#endif
 	/* we force update consideration on load-balancer moves */
 	update_cfs_rq_blocked_load(cfs_rq, !wakeup);
 }
@@ -2324,6 +1836,11 @@ static inline void dequeue_entity_load_avg(struct cfs_rq *cfs_rq,
 	update_cfs_rq_blocked_load(cfs_rq, !sleep);
 
 	cfs_rq->runnable_load_avg -= se->avg.load_avg_contrib;
+#ifdef CONFIG_MTK_SCHED_CMP_TGS
+	if(entity_is_task(se)){
+		update_tg_info(cfs_rq, se, -se->avg.load_avg_ratio);
+	}	
+#endif
 	if (sleep) {
 		cfs_rq->blocked_load_avg += se->avg.load_avg_contrib;
 		se->avg.decay_count = atomic64_read(&cfs_rq->decay_counter);
@@ -2656,6 +2173,7 @@ set_next_entity(struct cfs_rq *cfs_rq, struct sched_entity *se)
 		 */
 		update_stats_wait_end(cfs_rq, se);
 		__dequeue_entity(cfs_rq, se);
+		update_entity_load_avg(se, 1);
 	}
 
 	update_stats_curr_start(cfs_rq, se);
@@ -2750,15 +2268,15 @@ entity_tick(struct cfs_rq *cfs_rq, struct sched_entity *curr, int queued)
 	update_curr(cfs_rq);
 
 	/*
+	 * Update share accounting for long-running entities.
+	 */
+	update_entity_shares_tick(cfs_rq);
+
+	/*
 	 * Ensure that runnable average is periodically updated.
 	 */
 	update_entity_load_avg(curr, 1);
 	update_cfs_rq_blocked_load(cfs_rq, 1);
-
-	/*
-	 * Update share accounting for long-running entities.
-	 */
-	update_entity_shares_tick(cfs_rq);
 
 #ifdef CONFIG_SCHED_HRTICK
 	/*
@@ -2851,6 +2369,7 @@ static inline struct cfs_bandwidth *tg_cfs_bandwidth(struct task_group *tg)
 	return &tg->cfs_bandwidth;
 }
 
+#ifdef CONFIG_MTK_SCHED_CMP
 /* rq->task_clock normalized against any time this cfs_rq has spent throttled */
 static inline u64 cfs_rq_clock_task(struct cfs_rq *cfs_rq)
 {
@@ -2859,6 +2378,7 @@ static inline u64 cfs_rq_clock_task(struct cfs_rq *cfs_rq)
 
 	return rq_of(cfs_rq)->clock_task - cfs_rq->throttled_clock_task_time;
 }
+#endif
 
 /* returns 0 on failure to allocate runtime */
 static int assign_cfs_rq_runtime(struct cfs_rq *cfs_rq)
@@ -3004,18 +2524,20 @@ static int tg_unthrottle_up(struct task_group *tg, void *data)
 	cfs_rq->throttle_count--;
 #ifdef CONFIG_SMP
 	if (!cfs_rq->throttle_count) {
+# ifndef CONFIG_MTK_SCHED_CMP
 		u64 delta = rq->clock_task - cfs_rq->load_stamp;
 
 		/* leaving throttled state, advance shares averaging windows */
 		cfs_rq->load_stamp += delta;
 		cfs_rq->load_last += delta;
 
+		/* update entity weight now that we are on_rq again */
+		update_cfs_shares(cfs_rq);
+# else
 		/* adjust cfs_rq_clock_task() */
 		cfs_rq->throttled_clock_task_time += rq->clock_task -
 					     cfs_rq->throttled_clock_task;
-
-		/* update entity weight now that we are on_rq again */
-		update_cfs_shares(cfs_rq);
+# endif
 	}
 #endif
 
@@ -3027,11 +2549,16 @@ static int tg_throttle_down(struct task_group *tg, void *data)
 	struct rq *rq = data;
 	struct cfs_rq *cfs_rq = tg->cfs_rq[cpu_of(rq)];
 
-	/* group is entering throttled state, record last load */
-	if (!cfs_rq->throttle_count) {
-		update_cfs_load(cfs_rq, 0);
+#ifdef CONFIG_MTK_SCHED_CMP
+	/* group is entering throttled state, stop time */
+	if (!cfs_rq->throttle_count)
 		cfs_rq->throttled_clock_task = rq->clock_task;
-	}
+#else
+	/* group is entering throttled state, record last load */
+	if (!cfs_rq->throttle_count)
+		update_cfs_load(cfs_rq, 0);
+#endif
+
 	cfs_rq->throttle_count++;
 
 	return 0;
@@ -3070,7 +2597,13 @@ static void throttle_cfs_rq(struct cfs_rq *cfs_rq)
 		rq->nr_running -= task_delta;
 
 	cfs_rq->throttled = 1;
-	cfs_rq->throttled_clock = rq->clock;
+	/*
+	 * rather than changing name to throttled_clock, keep legacy design
+	 * for clean integration.
+	 *
+	 * f1b17280 sched: Maintain runnable averages across...
+	 */
+	cfs_rq->throttled_timestamp = rq->clock;
 	raw_spin_lock(&cfs_b->lock);
 	list_add_tail_rcu(&cfs_rq->throttled_list, &cfs_b->throttled_cfs_rq);
 	raw_spin_unlock(&cfs_b->lock);
@@ -3087,14 +2620,13 @@ void unthrottle_cfs_rq(struct cfs_rq *cfs_rq)
 	se = cfs_rq->tg->se[cpu_of(rq)];
 
 	cfs_rq->throttled = 0;
-
-	update_rq_clock(rq);
-
 	raw_spin_lock(&cfs_b->lock);
-	cfs_b->throttled_time += rq->clock - cfs_rq->throttled_clock;
+	cfs_b->throttled_time += rq->clock - cfs_rq->throttled_timestamp;
 	list_del_rcu(&cfs_rq->throttled_list);
 	raw_spin_unlock(&cfs_b->lock);
+	cfs_rq->throttled_timestamp = 0;
 
+	update_rq_clock(rq);
 	/* update hierarchical throttle state */
 	walk_tg_tree_from(cfs_rq->tg, tg_nop, tg_unthrottle_up, (void *)rq);
 
@@ -3471,20 +3003,7 @@ static void destroy_cfs_bandwidth(struct cfs_bandwidth *cfs_b)
 	hrtimer_cancel(&cfs_b->slack_timer);
 }
 
-static void __maybe_unused update_runtime_enabled(struct rq *rq)
-{
-	struct cfs_rq *cfs_rq;
-
-	for_each_leaf_cfs_rq(rq, cfs_rq) {
-		struct cfs_bandwidth *cfs_b = &cfs_rq->tg->cfs_bandwidth;
-
-		raw_spin_lock(&cfs_b->lock);
-		cfs_rq->runtime_enabled = cfs_b->quota != RUNTIME_INF;
-		raw_spin_unlock(&cfs_b->lock);
-	}
-}
-
-static void __maybe_unused unthrottle_offline_cfs_rqs(struct rq *rq)
+void unthrottle_offline_cfs_rqs(struct rq *rq)
 {
 	struct cfs_rq *cfs_rq;
 
@@ -3498,26 +3017,21 @@ static void __maybe_unused unthrottle_offline_cfs_rqs(struct rq *rq)
 		 * clock_task is not advancing so we just need to make sure
 		 * there's some valid quota amount
 		 */
-		cfs_rq->runtime_remaining = 1;
-		/*
-		 * Offline rq is schedulable till cpu is completely disabled
-		 * in take_cpu_down(), so we prevent new cfs throttling here.
-		 */
-		cfs_rq->runtime_enabled = 0;
-
+		cfs_rq->runtime_remaining = cfs_b->quota;
 		if (cfs_rq_throttled(cfs_rq))
 			unthrottle_cfs_rq(cfs_rq);
 	}
 }
 
 #else /* CONFIG_CFS_BANDWIDTH */
+# ifdef CONFIG_MTK_SCHED_CMP
 static inline u64 cfs_rq_clock_task(struct cfs_rq *cfs_rq)
 {
 	return rq_of(cfs_rq)->clock_task;
 }
-
-static void account_cfs_rq_runtime(struct cfs_rq *cfs_rq,
-				     unsigned long delta_exec) {}
+# endif /* CONFIG_MTK_SCHED_CMP */
+static __always_inline
+void account_cfs_rq_runtime(struct cfs_rq *cfs_rq, unsigned long delta_exec) {}
 static void check_cfs_rq_runtime(struct cfs_rq *cfs_rq) {}
 static void check_enqueue_throttle(struct cfs_rq *cfs_rq) {}
 static __always_inline void return_cfs_rq_runtime(struct cfs_rq *cfs_rq) {}
@@ -3549,8 +3063,7 @@ static inline struct cfs_bandwidth *tg_cfs_bandwidth(struct task_group *tg)
 	return NULL;
 }
 static inline void destroy_cfs_bandwidth(struct cfs_bandwidth *cfs_b) {}
-static inline void update_runtime_enabled(struct rq *rq) {}
-static inline void unthrottle_offline_cfs_rqs(struct rq *rq) {}
+void unthrottle_offline_cfs_rqs(struct rq *rq) {}
 
 #endif /* CONFIG_CFS_BANDWIDTH */
 
@@ -3661,6 +3174,21 @@ enqueue_task_fair(struct rq *rq, struct task_struct *p, int flags)
 		inc_nr_running(rq);
 	}
 	hrtick_update(rq);
+#ifdef CONFIG_MTK_SCHED_CMP_TGS
+	{
+	int id;
+	unsigned long flags;
+	struct task_struct *tg = p->group_leader;
+
+	if (group_leader_is_empty(p))
+		return;
+
+	id = cluster_id(rq->cpu);
+	raw_spin_lock_irqsave(&tg->thread_group_info_lock, flags);
+	tg->thread_group_info[id].cfs_nr_running++;
+	raw_spin_unlock_irqrestore(&tg->thread_group_info_lock, flags);
+	}
+#endif
 }
 
 static void set_next_buddy(struct sched_entity *se);
@@ -3723,13 +3251,32 @@ static void dequeue_task_fair(struct rq *rq, struct task_struct *p, int flags)
 		update_rq_runnable_avg(rq, 1);
 	}
 	hrtick_update(rq);
+#ifdef CONFIG_MTK_SCHED_CMP_TGS
+	{
+	int id;
+	unsigned long flags;
+	struct task_struct *tg = p->group_leader;
+
+	if (group_leader_is_empty(p))
+		return;
+
+	id = cluster_id(rq->cpu);
+	raw_spin_lock_irqsave(&tg->thread_group_info_lock, flags);
+	tg->thread_group_info[id].cfs_nr_running--;
+	raw_spin_unlock_irqrestore(&tg->thread_group_info_lock, flags);
+	}
+#endif
 }
 
 #ifdef CONFIG_SMP
 /* Used instead of source_load when we know the type == 0 */
 static unsigned long weighted_cpuload(const int cpu)
 {
+#ifdef CONFIG_MTK_SCHED_CMP
+	return cpu_rq(cpu)->cfs.runnable_load_avg;
+#else
 	return cpu_rq(cpu)->load.weight;
+#endif
 }
 
 /*
@@ -3770,6 +3317,19 @@ static unsigned long power_of(int cpu)
 	return cpu_rq(cpu)->cpu_power;
 }
 
+#ifdef CONFIG_MTK_SCHED_CMP
+static unsigned long cpu_avg_load_per_task(int cpu)
+{
+	struct rq *rq = cpu_rq(cpu);
+	unsigned long nr_running = ACCESS_ONCE(rq->nr_running);
+	unsigned long load_avg = rq->cfs.runnable_load_avg;
+
+	if (nr_running)
+		return load_avg / nr_running;
+
+	return 0;
+}
+#else
 static unsigned long cpu_avg_load_per_task(int cpu)
 {
 	struct rq *rq = cpu_rq(cpu);
@@ -3780,6 +3340,7 @@ static unsigned long cpu_avg_load_per_task(int cpu)
 
 	return 0;
 }
+#endif
 
 
 static void task_waking_fair(struct task_struct *p)
@@ -4038,6 +3599,9 @@ find_idlest_group(struct sched_domain *sd, struct task_struct *p,
 				load = target_load(i, load_idx);
 
 			avg_load += load;
+
+			mt_sched_printf("find_idlest_group cpu=%d avg=%lu",
+				i, avg_load);
 		}
 
 		/* Adjust by relative CPU power of the group */
@@ -4045,14 +3609,21 @@ find_idlest_group(struct sched_domain *sd, struct task_struct *p,
 
 		if (local_group) {
 			this_load = avg_load;
+			mt_sched_printf("find_idlest_group this_load=%lu",
+				this_load);
 		} else if (avg_load < min_load) {
 			min_load = avg_load;
 			idlest = group;
+			mt_sched_printf("find_idlest_group min_load=%lu",
+				min_load);
 		}
 	} while (group = group->next, group != sd->groups);
 
-	if (!idlest || 100*this_load < imbalance*min_load)
+	if (!idlest || 100*this_load < imbalance*min_load){
+		mt_sched_printf("find_idlest_group fail this_load=%lu min_load=%lu, imbalance=%d",
+			this_load, min_load, imbalance);
 		return NULL;
+	}
 	return idlest;
 }
 
@@ -4142,6 +3713,18 @@ done:
  *
  * preempt must be disabled.
  */
+#ifdef CONFIG_MTK_SCHED_CMP_TGS_WAKEUP
+extern struct cpumask *get_domain_cpus(int cluster_id, bool exclusiveOffline);
+static void check_cpus(int id, int i, struct cpumask *cpus)
+{
+	if(0 == cpus){
+		printk(KERN_EMERG "check_cpus %d: i=%d, cpus = 0\n", id, i);
+	}else if(cpumask_empty(cpus) && (0 != id)){
+		printk(KERN_EMERG "check_cpus %d: i=%d, *cpus = 0, onlineCPU=%lu\n",
+			id, i, cpu_online_mask->bits[0]);
+	}
+}
+#endif
 static int
 select_task_rq_fair(struct task_struct *p, int sd_flag, int wake_flags)
 {
@@ -4152,9 +3735,141 @@ select_task_rq_fair(struct task_struct *p, int sd_flag, int wake_flags)
 	int want_affine = 0;
 	int want_sd = 1;
 	int sync = wake_flags & WF_SYNC;
+#ifdef CONFIG_MTK_SCHED_CMP_TGS_WAKEUP
+	int prefer_local=0;
+#endif
+#ifdef CONFIG_MTK_SCHED_CMP_PACK_SMALL_TASK	
+	int buddy_cpu = per_cpu(sd_pack_buddy, cpu);
+#endif
 
 	if (p->rt.nr_cpus_allowed == 1)
 		return prev_cpu;
+#ifdef CONFIG_MTK_SCHED_CMP_PACK_SMALL_TASK
+#ifdef CONFIG_MTK_SCHED_CMP_POWER_AWARE_CONTROLLER
+	if (PA_ENABLE && (sd_flag & SD_BALANCE_WAKE) && (check_pack_buddy(buddy_cpu, p))) {
+#else
+	if ((sd_flag & SD_BALANCE_WAKE) && (check_pack_buddy(buddy_cpu, p))) {
+#endif
+		struct thread_group_info_t *src_tginfo, *dst_tginfo;
+		src_tginfo = &p->group_leader->thread_group_info[cluster_id(prev_cpu)]; //Compare with previous cpu(Not current cpu)
+		dst_tginfo = &p->group_leader->thread_group_info[cluster_id(buddy_cpu)];
+		if((cluster_id(prev_cpu) == cluster_id(buddy_cpu)) ||  
+			(src_tginfo->nr_running < dst_tginfo->nr_running))
+		{
+#ifdef CONFIG_MTK_SCHED_CMP_POWER_AWARE_CONTROLLER
+			PACK_FROM_CPUX_TO_CPUY_COUNT[cpu][buddy_cpu]++;
+			mt_sched_printf("[PA]pid=%d, Pack to CPU%d(CPU%d's buddy)\n", p->pid,buddy_cpu,cpu);
+			if(PA_MON_ENABLE) {
+				u8 i=0;
+				for(i=0;i<4; i++) {
+					if(strcmp(p->comm, &PA_MON[i][0]) == 0) {
+						TASK_PACK_CPU_COUNT[i][buddy_cpu]++;
+						printk(KERN_EMERG "[PA] %s PACK to CPU%d(CPU%d's buddy), pre(cpu%d)\n", p->comm, buddy_cpu,cpu, prev_cpu);
+						printk(KERN_EMERG "[PA]   Buddy RQ Usage = %u, Period = %u, NR = %u\n", 
+																per_cpu(BUDDY_CPU_RQ_USAGE, buddy_cpu),
+																per_cpu(BUDDY_CPU_RQ_PERIOD, buddy_cpu),
+																per_cpu(BUDDY_CPU_RQ_NR, buddy_cpu));
+						printk(KERN_EMERG "[PA]   Task Usage = %u, Period = %u\n", 
+																per_cpu(TASK_USGAE, cpu),
+																per_cpu(TASK_PERIOD, cpu));
+						break;										
+					}
+				}
+			}	
+#endif //CONFIG_MTK_SCHED_CMP_POWER_AWARE_CONTROLLER			
+			return buddy_cpu;
+		}		
+	}
+#endif /* CONFIG_MTK_SCHED_CMP_PACK_SMALL_TASK */		
+
+#ifdef CONFIG_MTK_SCHED_CMP_TGS_WAKEUP
+{
+	int i, j;
+	int max_cnt=0, cnt;
+	int max_clid=-1;
+	int idle_cnt, max_idle_cnt=0;
+	int max_idle_clid=-1;
+	int in_prev=0;
+	struct cpumask *cpus;
+	int num_cluster=cluster_nr();
+	for(i=0; i< num_cluster; i++) {
+		cnt = p->group_leader->thread_group_info[i].nr_running;
+		mt_sched_printf("wakeup %d %s clid=%d cnt=%d max_cnt=%d",
+			p->pid, p->comm, i, cnt, max_cnt); 
+
+		idle_cnt = 0;
+		cpus = get_domain_cpus(i, 1);
+		check_cpus(0, i, cpus);
+
+		if(cpus!=0){
+			for_each_cpu(j, cpus){
+				if ( 0 == cpu_rq(j)->nr_running)
+					idle_cnt++;
+			}
+		}
+
+		if(idle_cnt == 0){
+			mt_sched_printf("wakeup %d %s clid=%d cnt=%d ldle_cnt=%d",
+				p->pid, p->comm, i, cnt, idle_cnt); 
+			continue;
+		}
+
+		if(cnt!=0){
+			mt_sched_printf("wakeup %d %s clid=%d cnt=%d max_cnt=%d",
+				p->pid, p->comm, i, cnt, max_cnt); 
+			if (cnt > max_cnt) {
+				if(i==cmp_cpu_domain(cpu)->cluster_id) {
+					in_prev=1;
+				}else{
+					in_prev=0;
+				}
+				max_clid = i;
+				max_cnt = cnt;
+				mt_sched_printf("wakeup %d %s clid=%d max_clid=%d max_cnt=%d",
+					p->pid, p->comm, i, max_clid, max_cnt); 
+			}
+
+			if(cnt == max_cnt){
+				if(i==cmp_cpu_domain(cpu)->cluster_id) {
+					in_prev=1;
+					max_clid = i;
+					max_cnt = cnt;
+				}
+			}
+		}else if( 0 == max_cnt ){
+	
+			if(idle_cnt > max_idle_cnt){
+				max_idle_clid = i;
+				max_idle_cnt = idle_cnt;
+			}
+			mt_sched_printf("wakeup %d %s i=%d idle_cnt=%d max_idle_clid=%d max_idle_cnt=%d",
+				p->pid, p->comm, i, idle_cnt, max_idle_clid, max_idle_cnt); 
+		}
+			
+	}
+
+	mt_sched_printf("wakeup %d %s cpu=%d, max_clid=%d max_idle_clid=%d in_prev=%d",
+		p->pid, p->comm, cpu, max_clid, max_idle_clid, in_prev); 
+
+	if (-1 != max_clid) {
+		if (!in_prev) {
+			struct cpumask *cpus;
+			cpus = get_domain_cpus(max_clid, 1);
+			check_cpus(1, max_clid, cpus);
+			cpu = cpumask_any(cpus);	
+
+			mt_sched_printf("wakeup %d %s cpu=%d, max_clid=%d",
+				p->pid, p->comm, cpu, max_clid); 
+		}
+	}else if( -1 != max_idle_clid){
+		struct cpumask *cpus;
+		cpus = get_domain_cpus(max_idle_clid, 1);
+		check_cpus(2, max_idle_clid, cpus);
+		cpu = cpumask_any(cpus);
+
+		mt_sched_printf("wakeup %d %s cpu=%d, max_idle_clid=%d",
+			p->pid, p->comm, cpu, max_idle_clid);
+	}
 
 	if (sd_flag & SD_BALANCE_WAKE) {
 		if (cpumask_test_cpu(cpu, tsk_cpus_allowed(p)))
@@ -4162,8 +3877,29 @@ select_task_rq_fair(struct task_struct *p, int sd_flag, int wake_flags)
 		new_cpu = prev_cpu;
 	}
 
+	if( (-1 != max_clid) ||  (-1 != max_idle_clid) ){
+		prefer_local = 1;
+		new_cpu = cpu;
+		mt_sched_printf("wakeup %d %s prefer_local=%d", p->pid, p->comm, prefer_local);
+		// debug only
+		if ( ( 8 == new_cpu ) || ( 8 == cpu )){
+			printk(KERN_EMERG "check_cpus new_cpu=%d, cpu=%d, cpus=%lu, onlineCPU=%lu, max_clid=%d, max_idle_clid=%d\n",
+				new_cpu, cpu, cpus->bits[0], cpu_online_mask->bits[0], max_clid, max_idle_clid);
+		}
+	}
+}
+#else
+	if (sd_flag & SD_BALANCE_WAKE) {
+		if (cpumask_test_cpu(cpu, tsk_cpus_allowed(p)))
+			want_affine = 1;
+		new_cpu = prev_cpu;
+	}
+
+#endif
 	rcu_read_lock();
 	for_each_domain(cpu, tmp) {
+		mt_sched_printf("wakeup %d %s cpu=%d, prev_cpu=%d, new_cpu=%d, want_affine=%d, want_sd=%d tmp->flags=%x",
+			p->pid, p->comm, cpu, prev_cpu, new_cpu, want_affine, want_sd, tmp->flags); 
 		if (!(tmp->flags & SD_LOAD_BALANCE))
 			continue;
 
@@ -4201,15 +3937,41 @@ select_task_rq_fair(struct task_struct *p, int sd_flag, int wake_flags)
 			want_affine = 0;
 		}
 
-		if (!want_sd && !want_affine)
+		if (!want_sd && !want_affine){
+			mt_sched_printf("wakeup %d %s want_sd=%d want_affine=%d",
+				p->pid, p->comm, want_sd, want_affine);
 			break;
+		}
 
-		if (!(tmp->flags & sd_flag))
+		if (!(tmp->flags & sd_flag)){
+#ifdef CONFIG_MTK_SCHED_CMP_TGS_WAKEUP
+			if( !prefer_local ){
+				mt_sched_printf("wakeup %d %s tmp->flags=%x sd_flag=%x prefer_local=%d",
+					p->pid, p->comm, tmp->flags, sd_flag, prefer_local);
+				continue;
+			}
+#else
 			continue;
+#endif
+			
+		}
 
-		if (want_sd)
+		if (want_sd){
 			sd = tmp;
+		}
+#ifdef CONFIG_MTK_SCHED_CMP_TGS_WAKEUP
+		if (prefer_local){
+			sd = tmp;
+
+			mt_sched_printf("wakeup %d %s prefer_local=%x",
+				p->pid, p->comm, prefer_local);
+
+			break;
+		}
+#endif
 	}
+	mt_sched_printf("wakeup %d %s",
+		p->pid, p->comm);
 
 	if (affine_sd) {
 		if (cpu == prev_cpu || wake_affine(affine_sd, p, sync))
@@ -4224,6 +3986,9 @@ select_task_rq_fair(struct task_struct *p, int sd_flag, int wake_flags)
 		struct sched_group *group;
 		int weight;
 
+		mt_sched_printf("wakeup %d %s find_idlest_group cpu=%d sd->flags=%x sd_flag=%x",
+			p->pid, p->comm, cpu, sd->flags, sd_flag);
+
 		if (!(sd->flags & sd_flag)) {
 			sd = sd->child;
 			continue;
@@ -4232,9 +3997,13 @@ select_task_rq_fair(struct task_struct *p, int sd_flag, int wake_flags)
 		if (sd_flag & SD_BALANCE_WAKE)
 			load_idx = sd->wake_idx;
 
+		mt_sched_printf("wakeup %d %s find_idlest_group cpu=%d",
+			p->pid, p->comm, cpu);
 		group = find_idlest_group(sd, p, cpu, load_idx);
 		if (!group) {
 			sd = sd->child;
+			mt_sched_printf("wakeup %d %s find_idlest_group child", 
+				p->pid, p->comm);
 			continue;
 		}
 
@@ -4242,10 +4011,14 @@ select_task_rq_fair(struct task_struct *p, int sd_flag, int wake_flags)
 		if (new_cpu == -1 || new_cpu == cpu) {
 			/* Now try balancing at a lower domain level of cpu */
 			sd = sd->child;
+			mt_sched_printf("wakeup %d %s find_idlest_cpu sd->child=%x",
+				p->pid, p->comm, sd);
 			continue;
 		}
 
 		/* Now try balancing at a lower domain level of new_cpu */
+		mt_sched_printf("wakeup %d %s find_idlest_cpu cpu=%d sd=%x",
+				p->pid, p->comm, new_cpu, sd);
 		cpu = new_cpu;
 		weight = sd->span_weight;
 		sd = NULL;
@@ -4254,6 +4027,8 @@ select_task_rq_fair(struct task_struct *p, int sd_flag, int wake_flags)
 				break;
 			if (tmp->flags & sd_flag)
 				sd = tmp;
+			mt_sched_printf("wakeup %d %s sd=%x weight=%d, tmp->span_weight=%d", 
+				p->pid, p->comm, sd, weight, tmp->span_weight);
 		}
 		/* while loop will break here if sd == NULL */
 	}
@@ -4263,6 +4038,7 @@ unlock:
 	return new_cpu;
 }
 
+#ifdef CONFIG_MTK_SCHED_CMP
 /*
  * Called immediately before a task is migrated to a new cpu; task_cpu(p) and
  * cfs_rq_of(p) references at time of call are still valid and identify the
@@ -4287,6 +4063,7 @@ migrate_task_rq_fair(struct task_struct *p, int next_cpu)
 						&cfs_rq->removed_load);
 	}
 }
+#endif
 #endif /* CONFIG_SMP */
 
 static unsigned long
@@ -4544,8 +4321,6 @@ static bool yield_to_task_fair(struct rq *rq, struct task_struct *p, bool preemp
 
 static unsigned long __read_mostly max_load_balance_interval = HZ/10;
 
-enum fbq_type { regular, remote, all };
-
 #define LBF_ALL_PINNED	0x01
 #define LBF_NEED_BREAK	0x02
 
@@ -4565,8 +4340,12 @@ struct lb_env {
 	unsigned int		loop;
 	unsigned int		loop_break;
 	unsigned int		loop_max;
-
-	enum fbq_type		fbq_type;
+#ifdef CONFIG_MT_LOAD_BALANCE_ENHANCEMENT
+	int			mt_check_cache_in_idle;
+#endif 	
+#ifdef CONFIG_MT_LOAD_BALANCE_PROFILER
+	unsigned int 		fail_reason;
+#endif	
 };
 
 /*
@@ -4584,8 +4363,13 @@ static void move_task(struct task_struct *p, struct lb_env *env)
 /*
  * Is this task likely cache-hot:
  */
+#if defined(CONFIG_MT_LOAD_BALANCE_ENHANCEMENT)
+static int
+task_hot(struct task_struct *p, u64 now, struct sched_domain *sd, int mt_check_cache_in_idle)
+#else
 static int
 task_hot(struct task_struct *p, u64 now, struct sched_domain *sd)
+#endif
 {
 	s64 delta;
 
@@ -4598,6 +4382,12 @@ task_hot(struct task_struct *p, u64 now, struct sched_domain *sd)
 	/*
 	 * Buddy candidates are cache hot:
 	 */
+#ifdef CONFIG_MT_LOAD_BALANCE_ENHANCEMENT
+	if (!mt_check_cache_in_idle){
+		if ( !this_rq()->nr_running && (task_rq(p)->nr_running >= 2) )
+			return 0;
+	}
+#endif 	 
 	if (sched_feat(CACHE_HOT_BUDDY) && this_rq()->nr_running &&
 			(&p->se == cfs_rq_of(&p->se)->next ||
 			 &p->se == cfs_rq_of(&p->se)->last))
@@ -4628,12 +4418,30 @@ int can_migrate_task(struct task_struct *p, struct lb_env *env)
 	 */
 	if (!cpumask_test_cpu(env->dst_cpu, tsk_cpus_allowed(p))) {
 		schedstat_inc(p, se.statistics.nr_failed_migrations_affine);
+#ifdef CONFIG_MT_LOAD_BALANCE_PROFILER
+		mt_lbprof_stat_or(env->fail_reason, MT_LBPROF_AFFINITY);
+		if(mt_lbprof_lt (env->sd->mt_lbprof_nr_balance_failed, MT_LBPROF_NR_BALANCED_FAILED_UPPER_BOUND)){
+			char strings[128]="";
+			snprintf(strings, 128, "%d:balance fail:affinity:%d:%d:%s:0x%lu"
+				, env->dst_cpu, env->src_cpu, p->pid, p->comm, p->cpus_allowed.bits[0]);
+			trace_sched_lbprof_log(strings);
+		}
+#endif		
 		return 0;
 	}
 	env->flags &= ~LBF_ALL_PINNED;
 
 	if (task_running(env->src_rq, p)) {
 		schedstat_inc(p, se.statistics.nr_failed_migrations_running);
+#ifdef CONFIG_MT_LOAD_BALANCE_PROFILER
+		mt_lbprof_stat_or(env->fail_reason, MT_LBPROF_RUNNING);
+		if( mt_lbprof_lt (env->sd->mt_lbprof_nr_balance_failed, MT_LBPROF_NR_BALANCED_FAILED_UPPER_BOUND)){
+			char strings[128]="";
+			snprintf(strings, 128, "%d:balance fail:running:%d:%d:%s"
+				, env->dst_cpu, env->src_cpu, p->pid, p->comm);
+			trace_sched_lbprof_log(strings);
+		}
+#endif		
 		return 0;
 	}
 
@@ -4642,8 +4450,11 @@ int can_migrate_task(struct task_struct *p, struct lb_env *env)
 	 * 1) task is cache cold, or
 	 * 2) too many balance attempts have failed.
 	 */
-
+#if defined(CONFIG_MT_LOAD_BALANCE_ENHANCEMENT)
+	tsk_cache_hot = task_hot(p, env->src_rq->clock_task, env->sd, env->mt_check_cache_in_idle);
+#else
 	tsk_cache_hot = task_hot(p, env->src_rq->clock_task, env->sd);
+#endif 
 	if (!tsk_cache_hot ||
 		env->sd->nr_balance_failed > env->sd->cache_nice_tries) {
 #ifdef CONFIG_SCHEDSTATS
@@ -4657,6 +4468,15 @@ int can_migrate_task(struct task_struct *p, struct lb_env *env)
 
 	if (tsk_cache_hot) {
 		schedstat_inc(p, se.statistics.nr_failed_migrations_hot);
+#ifdef CONFIG_MT_LOAD_BALANCE_PROFILER
+		mt_lbprof_stat_or(env->fail_reason, MT_LBPROF_CACHEHOT);
+		if(mt_lbprof_lt (env->sd->mt_lbprof_nr_balance_failed, MT_LBPROF_NR_BALANCED_FAILED_UPPER_BOUND)){
+			char strings[128]="";
+			snprintf(strings, 128, "%d:balance fail:cache hot:%d:%d:%s"
+				, env->dst_cpu, env->src_cpu, p->pid, p->comm);
+			trace_sched_lbprof_log(strings);
+		}
+#endif		
 		return 0;
 	}
 	return 1;
@@ -4672,8 +4492,18 @@ int can_migrate_task(struct task_struct *p, struct lb_env *env)
 static int move_one_task(struct lb_env *env)
 {
 	struct task_struct *p, *n;
+#ifdef CONFIG_MT_LOAD_BALANCE_ENHANCEMENT
+	env->mt_check_cache_in_idle = 1;
+#endif
+#ifdef CONFIG_MT_LOAD_BALANCE_PROFILER
+	mt_lbprof_stat_set(env->fail_reason, MT_LBPROF_NO_TRIGGER);
+#endif
 
 	list_for_each_entry_safe(p, n, &env->src_rq->cfs_tasks, se.group_node) {
+#ifdef CONFIG_MTK_SCHED_CMP_LAZY_BALANCE
+		if(need_lazy_balance(env->dst_cpu, env->src_cpu, p))
+			continue;
+#endif			
 		if (throttled_lb_pair(task_group(p), env->src_rq->cpu, env->dst_cpu))
 			continue;
 
@@ -4713,6 +4543,8 @@ static int move_tasks(struct lb_env *env)
 	if (env->load_move <= 0)
 		return 0;
 
+	mt_sched_printf("move_tasks start ");
+
 	while (!list_empty(tasks)) {
 		p = list_first_entry(tasks, struct task_struct, se.group_node);
 
@@ -4727,7 +4559,10 @@ static int move_tasks(struct lb_env *env)
 			env->flags |= LBF_NEED_BREAK;
 			break;
 		}
-
+#ifdef CONFIG_MTK_SCHED_CMP_LAZY_BALANCE
+		if(need_lazy_balance(env->dst_cpu, env->src_cpu, p))	
+			goto next;
+#endif
 		if (throttled_lb_pair(task_group(p), env->src_cpu, env->dst_cpu))
 			goto next;
 
@@ -4775,13 +4610,420 @@ next:
 	 */
 	schedstat_add(env->sd, lb_gained[env->idle], pulled);
 
+	mt_sched_printf("move_tasks end");
+
 	return pulled;
 }
 
+#ifdef CONFIG_MTK_SCHED_CMP_TGS
+/*
+ * move_tasks tries to move up to load_move weighted load from busiest to
+ * this_rq, as part of a balancing operation within domain "sd".
+ * Returns 1 if successful and 0 otherwise.
+ *
+ * Called with both runqueues locked.
+ */
+static int move_tasks_tg(struct lb_env *env)
+{
+	struct list_head *tasks = &env->src_rq->cfs_tasks;
+	struct task_struct *p;
+	unsigned long load = 0;
+	int pulled = 0;
+
+	long tg_load_move, other_load_move;
+	struct list_head tg_tasks, other_tasks;
+	int src_clid, dst_clid;
+	int src_nr_cpus;
+#ifdef CONFIG_MTK_SCHED_CMP_TGS_WAKEUP
+
+	struct cpumask *cpus;
+#endif
+#ifdef MTK_QUICK 
+	int flag = 0;
+#endif
+
+	if (env->load_move <= 0)
+		return 0;
+
+	tg_load_move = env->load_move;
+	other_load_move = env->load_move;
+	INIT_LIST_HEAD(&tg_tasks);
+	INIT_LIST_HEAD(&other_tasks);
+	src_clid = cluster_id(env->src_cpu);
+	dst_clid = cluster_id(env->dst_cpu);
+	BUG_ON(dst_clid == -1 || src_clid == -1);
+	src_nr_cpus = nr_cpu_of_cluster(src_clid, 0);
+
+#ifdef CONFIG_MTK_SCHED_CMP_TGS_WAKEUP
+	cpus = get_domain_cpus(src_clid, 1);
+#endif
+	mt_sched_printf("move_tasks_tg start: src:cpu=%d clid=%d runnable_load=%lu dst:cpu=%d clid=%d runnable_load=%lu imbalance=%ld curr->on_rq=%d",
+		env->src_cpu, src_clid, cpu_rq(env->src_cpu)->cfs.runnable_load_avg,
+		env->dst_cpu, dst_clid, cpu_rq(env->dst_cpu)->cfs.runnable_load_avg, env->load_move,
+		env->dst_rq->curr->on_rq);
+
+	while (!list_empty(tasks)) {
+		struct thread_group_info_t *src_tginfo, *dst_tginfo;
+
+		p = list_first_entry(tasks, struct task_struct, se.group_node);
+
+#ifdef CONFIG_MT_SCHED_INFO
+		mt_sched_printf("check: pid=%d comm=%s load_avg_contrib=%lu h_load=%lu runnable_load_avg=%lu loop=%d max=%d env->load_move=%d tg_load_move=%d",
+			p->pid, p->comm, p->se.avg.load_avg_contrib,
+			task_cfs_rq(p)->h_load, task_cfs_rq(p)->runnable_load_avg,
+			env->loop, env->loop_max, 
+			env->load_move, tg_load_move);
+#endif
+
+		env->loop++;
+		/* We've more or less seen every task there is, call it quits */
+		if (env->loop > env->loop_max)
+			break;
+
+		if (env->load_move <= 0)
+			break;
+
+		load = task_h_load(p);
+		BUG_ON(p == NULL || p->group_leader == NULL);
+		src_tginfo = &p->group_leader->thread_group_info[src_clid];
+		dst_tginfo = &p->group_leader->thread_group_info[dst_clid];
+
+		/* rule0 */
+		if (can_migrate_task(p, env)) {
+#ifdef CONFIG_MT_SCHED_INFO
+			mt_sched_printf("check rule0: pid=%d comm=%s load=%ld src:clid=%d tginfo->nr_running=%ld nr_cpus=%d load_avg_ratio=%ld",
+				p->pid, p->comm, p->se.avg.load_avg_ratio, 
+				src_clid, src_tginfo->nr_running, src_nr_cpus,
+				src_tginfo->load_avg_ratio);
+#endif
+#ifdef CONFIG_MTK_SCHED_CMP_TGS_WAKEUP
+			if ((src_tginfo->nr_running <= src_nr_cpus) && 
+		    	   (src_tginfo->nr_running > dst_tginfo->nr_running)){
+				mt_sched_printf("hit ruleA: bypass pid=%d comm=%s src:nr_running=%ld nr_cpus=%ld dst:nr_running=%ld", 
+				p->pid, p->comm, src_tginfo->nr_running, src_nr_cpus, dst_tginfo->nr_running);
+				continue;
+			}
+#endif
+
+			if ((p->se.avg.load_avg_ratio*4  >=  NICE_0_LOAD*3) &&
+			    src_tginfo->nr_running > src_nr_cpus &&
+			    src_tginfo->load_avg_ratio*10 > NICE_0_LOAD*src_nr_cpus*9) {
+				//pr_warn("[%s] hit rule0, candidate_load_move/load_move (%ld/%ld)\n",
+				//	__func__, candidate_load_move, env->load_move);
+				pulled++;
+				env->load_move -= load;
+				tg_load_move -= load;
+				other_load_move -= load;
+				mt_sched_printf("hit rule0: pid=%d comm=%s load=%ld imbalance=%ld tg_imbalance=%ld other_load_move=%ld",
+					p->pid, p->comm, load, env->load_move, tg_load_move, other_load_move);
+				move_task(p, env);
+
+				continue;
+			}
+		} else {
+			mt_sched_printf("can not migrate: pid=%d comm=%s",
+				p->pid, p->comm);
+			goto next;
+		}
+
+#if 0 // TO check
+		/* take a breather every nr_migrate tasks */
+		if (env->loop > env->loop_break) {
+			env->loop_break += sched_nr_migrate_break;
+			env->flags |= LBF_NEED_BREAK;
+			break;
+		}
+#endif
+
+		if (throttled_lb_pair(task_group(p), env->src_cpu, env->dst_cpu)) {
+			mt_sched_printf("can not migrate: pid=%d comm=%s throttled_lb_pair",
+				p->pid, p->comm );
+			goto next;
+		}
+
+		if (sched_feat(LB_MIN) && load < 16 && !env->sd->nr_balance_failed) {
+			mt_sched_printf("can not migrate: pid=%d comm=%s sched_feat",
+				p->pid, p->comm );
+			goto next;
+		}
+
+		if ((load / 2) > env->load_move) {
+			mt_sched_printf("can not migrate: pid=%d comm=%s load=%ld imbalance=%ld",
+				p->pid, p->comm, load, env->load_move );
+			goto next;
+		}
+
+
+		if ((load / 2) > tg_load_move) {
+			mt_sched_printf("can not migrate: pid=%d comm=%s load=%ld imbalance=%ld",
+				p->pid, p->comm, load, tg_load_move );
+			goto next;
+		}
+
+#ifdef MTK_QUICK 
+		if (candidate_load_move <= 0) {
+			mt_sched_printf("check: pid=%d comm=%s candidate_load_move=%d",
+				p->pid, p->comm, candidate_load_move);
+			goto next;
+		}
+#endif
+
+		/* rule1 */
+#ifdef CONFIG_MT_SCHED_INFO
+		mt_sched_printf("check rule1: pid=%d p->comm=%s thread_group_cnt=%d",
+			p->pid, p->comm, 
+			p->group_leader->thread_group_info[0].nr_running + 
+			p->group_leader->thread_group_info[1].nr_running);
+#endif
+		if (thread_group_empty(p)) {
+			list_move_tail(&p->se.group_node, &tg_tasks);
+			tg_load_move -= load;
+			other_load_move -= load;
+			mt_sched_printf("hit rule1: pid=%d p->comm=%s load=%ld tg_imbalance=%ld",
+			   p->pid, p->comm, load, tg_load_move);
+			continue;
+		}
+
+		/* rule2 */
+#ifdef CONFIG_MT_SCHED_INFO
+		mt_sched_printf("check rule2: pid=%d p->comm=%s %ld, %ld, %ld, %ld, %ld",
+			p->pid, p->comm, src_tginfo->nr_running, src_tginfo->cfs_nr_running, dst_tginfo->nr_running, 
+			p->se.avg.load_avg_ratio, src_tginfo->load_avg_ratio);
+#endif
+		if ((src_tginfo->nr_running < dst_tginfo->nr_running) &&
+		   ((p->se.avg.load_avg_ratio * src_tginfo->cfs_nr_running) <= 
+		    src_tginfo->load_avg_ratio)) {
+			list_move_tail(&p->se.group_node, &tg_tasks);
+			tg_load_move -= load;
+			other_load_move -= load;
+			mt_sched_printf("hit rule2: pid=%d p->comm=%s load=%ld tg_imbalance=%ld",
+			   p->pid, p->comm, load, tg_load_move);
+			continue;
+		}
+#ifdef CONFIG_MTK_SCHED_CMP_LAZY_BALANCE
+		if(need_lazy_balance(env->dst_cpu, env->src_cpu, p))
+			goto next;
+#endif
+		if ((load / 2) > other_load_move)
+			goto next;
+/*
+		if (other_load_move <= 0)
+			goto next;
+*/
+
+		/* original rule */
+		list_move_tail(&p->se.group_node, &other_tasks);
+		other_load_move -= load;
+		continue;
+next:
+		list_move_tail(&p->se.group_node, tasks);
+	} // end of while()
+
+	while (!list_empty(&tg_tasks)) {
+		p = list_first_entry(&tg_tasks, struct task_struct, se.group_node);
+		list_move_tail(&p->se.group_node, tasks);
+
+		if (env->load_move > 0) {
+			load = task_h_load(p);
+			if (load / 2 > env->load_move){
+				mt_sched_printf("overload rule1,2: pid=%d p->comm=%s load=%ld imbalance=%ld",
+		   	   	   p->pid, p->comm, load, env->load_move);
+#ifdef MTK_QUICK 
+
+				flag=1;
+#endif
+				continue;
+			}
+
+			move_task(p, env);
+			env->load_move -= load;
+			pulled++;
+
+			mt_sched_printf("migrate hit rule1,2: pid=%d p->comm=%s load=%ld imbalance=%ld",
+		   	   p->pid, p->comm, load, env->load_move);
+		}
+	}
+
+	mt_sched_printf("move_tasks_tg finish rule migrate");
+
+	while (!list_empty(&other_tasks)) {
+		p = list_first_entry(&other_tasks, struct task_struct, se.group_node);
+		list_move_tail(&p->se.group_node, tasks);
+
+#ifdef MTK_QUICK
+		if (!flag && (env->load_move > 0)) {
+#else
+		if (env->load_move > 0) {
+#endif
+			load = task_h_load(p);
+
+			if ((load / 2) > env->load_move){
+				mt_sched_printf("overload others: pid=%d p->comm=%s load=%ld imbalance=%ld",
+		   	   	   p->pid, p->comm, load, env->load_move);
+				continue;
+			}
+
+			move_task(p, env);
+			env->load_move -= load;
+			pulled++;
+
+			mt_sched_printf("migrate others: pid=%d p->comm=%s load=%ld imbalance=%ld",
+		  	   p->pid, p->comm, load, env->load_move);
+		}
+	}
+
+	/*
+	 * Right now, this is one of only two places move_task() is called,
+	 * so we can safely collect move_task() stats here rather than
+	 * inside move_task().
+	 */
+	schedstat_add(env->sd, lb_gained[env->idle], pulled);
+
+ 	mt_sched_printf("move_tasks_tg finish pulled=%d imbalance=%ld", pulled, env->load_move);
+
+	return pulled;
+}
+
+#endif /* CONFIG_MTK_SCHED_CMP_TGS */
+
+#ifdef CONFIG_MTK_SCHED_CMP_LAZY_BALANCE
+static int need_lazy_balance(int dst_cpu, int src_cpu, struct task_struct *p)
+{
+		/* Lazy balnace for small task
+		1. src cpu is buddy cpu
+		2. src cpu is not busy cpu
+		3. p is light task
+		*/	
+#ifdef CONFIG_MTK_SCHED_CMP_POWER_AWARE_CONTROLLER		
+		if ( PA_ENABLE && cpumask_test_cpu(src_cpu, &buddy_cpu_map) &&
+			!is_buddy_busy(src_cpu) && is_light_task(p)) {
+#else
+		if (cpumask_test_cpu(src_cpu, &buddy_cpu_map) &&
+			!is_buddy_busy(src_cpu) && is_light_task(p)) {
+#endif
+#ifdef CONFIG_MTK_SCHED_CMP_POWER_AWARE_CONTROLLER
+			unsigned int i;
+			AVOID_LOAD_BALANCE_FROM_CPUX_TO_CPUY_COUNT[src_cpu][dst_cpu]++;
+			mt_sched_printf("[PA]pid=%d, Lazy balance from CPU%d to CPU%d\n)\n", p->pid, src_cpu, dst_cpu);
+			for(i=0;i<4;i++) {
+				if(PA_MON_ENABLE && (strcmp(p->comm, &PA_MON[i][0]) == 0)) {
+					printk(KERN_EMERG "[PA] %s Lazy balance from CPU%d to CPU%d\n", p->comm, src_cpu, dst_cpu);
+	//				printk(KERN_EMERG "[PA]   src_cpu RQ Usage = %u, Period = %u, NR = %u\n", 
+	//														per_cpu(BUDDY_CPU_RQ_USAGE, src_cpu),
+	//														per_cpu(BUDDY_CPU_RQ_PERIOD, src_cpu),
+	//														per_cpu(BUDDY_CPU_RQ_NR, src_cpu));
+	//				printk(KERN_EMERG "[PA]   Task Usage = %u, Period = %u\n", 
+	//														p->se.avg.usage_avg_sum,
+	//														p->se.avg.runnable_avg_period);
+				}
+			}
+#endif		
+			return 1;
+		}
+		else
+			return 0;
+}
+#endif
 #ifdef CONFIG_FAIR_GROUP_SCHED
 /*
  * update tg->load_weight by folding this cpu's load_avg
  */
+# ifdef CONFIG_MTK_SCHED_CMP
+static void __update_blocked_averages_cpu(struct task_group *tg, int cpu)
+{
+	struct sched_entity *se = tg->se[cpu];
+	struct cfs_rq *cfs_rq = tg->cfs_rq[cpu];
+
+	/* throttled entities do not contribute to load */
+	if (throttled_hierarchy(cfs_rq))
+		return;
+
+	update_cfs_rq_blocked_load(cfs_rq, 1);
+
+	if (se) {
+		update_entity_load_avg(se, 1);
+		/*
+		 * We pivot on our runnable average having decayed to zero for
+		 * list removal.  This generally implies that all our children
+		 * have also been removed (modulo rounding error or bandwidth
+		 * control); however, such cases are rare and we can fix these
+		 * at enqueue.
+		 *
+		 * TODO: fix up out-of-order children on enqueue.
+		 */
+		if (!se->avg.runnable_avg_sum && !cfs_rq->nr_running)
+			list_del_leaf_cfs_rq(cfs_rq);
+	} else {
+		struct rq *rq = rq_of(cfs_rq);
+		update_rq_runnable_avg(rq, rq->nr_running);
+	}
+}
+
+static void update_blocked_averages(int cpu)
+{
+	struct rq *rq = cpu_rq(cpu);
+	struct cfs_rq *cfs_rq;
+	unsigned long flags;
+
+	raw_spin_lock_irqsave(&rq->lock, flags);
+	update_rq_clock(rq);
+	/*
+	 * Iterates the task_group tree in a bottom up fashion, see
+	 * list_add_leaf_cfs_rq() for details.
+	 */
+	for_each_leaf_cfs_rq(rq, cfs_rq) {
+		/*
+		 * Note: We may want to consider periodically releasing
+		 * rq->lock about these updates so that creating many task
+		 * groups does not result in continually extending hold time.
+		 */
+		__update_blocked_averages_cpu(cfs_rq->tg, rq->cpu);
+	}
+
+	raw_spin_unlock_irqrestore(&rq->lock, flags);
+}
+
+/*
+ * Compute the cpu's hierarchical load factor for each task group.
+ * This needs to be done in a top-down fashion because the load of a child
+ * group is a fraction of its parents load.
+ */
+static int tg_load_down(struct task_group *tg, void *data)
+{
+	unsigned long load;
+	long cpu = (long)data;
+
+	if (!tg->parent) {
+		/*
+		 * rq's sched_avg is not updated accordingly. adopt rq's
+		 * corresponding cfs_rq runnable loading instead.
+		 *
+		 * a003a25b sched: Consider runnable load average...
+		 *
+
+		load = cpu_rq(cpu)->avg.load_avg_contrib;
+
+		 */
+		load = cpu_rq(cpu)->cfs.runnable_load_avg;
+	} else {
+		load = tg->parent->cfs_rq[cpu]->h_load;
+		load = div64_ul(load * tg->se[cpu]->avg.load_avg_contrib,
+				tg->parent->cfs_rq[cpu]->runnable_load_avg + 1);
+	}
+
+	tg->cfs_rq[cpu]->h_load = load;
+
+	return 0;
+}
+
+static unsigned long task_h_load(struct task_struct *p)
+{
+	struct cfs_rq *cfs_rq = task_cfs_rq(p);
+
+	return div64_ul(p->se.avg.load_avg_contrib * cfs_rq->h_load,
+			cfs_rq->runnable_load_avg + 1);
+}
+# else /* !CONFIG_MTK_SCHED_CMP */
 static int update_shares_cpu(struct task_group *tg, int cpu)
 {
 	struct cfs_rq *cfs_rq;
@@ -4798,7 +5040,6 @@ static int update_shares_cpu(struct task_group *tg, int cpu)
 
 	update_rq_clock(rq);
 	update_cfs_load(cfs_rq, 1);
-	update_cfs_rq_blocked_load(cfs_rq, 1);
 
 	/*
 	 * We need to update shares after updating tg->load_weight in
@@ -4845,20 +5086,13 @@ static int tg_load_down(struct task_group *tg, void *data)
 		load = cpu_rq(cpu)->load.weight;
 	} else {
 		load = tg->parent->cfs_rq[cpu]->h_load;
-		load = div64_ul(load * tg->se[cpu]->avg.load_avg_contrib,
-				tg->parent->cfs_rq[cpu]->runnable_load_avg + 1);
+		load *= tg->se[cpu]->load.weight;
+		load /= tg->parent->cfs_rq[cpu]->load.weight + 1;
 	}
 
 	tg->cfs_rq[cpu]->h_load = load;
 
 	return 0;
-}
-
-static void update_h_load(long cpu)
-{
-	rcu_read_lock();
-	walk_tg_tree(tg_load_down, tg_nop, (void *)cpu);
-	rcu_read_unlock();
 }
 
 static unsigned long task_h_load(struct task_struct *p)
@@ -4871,19 +5105,40 @@ static unsigned long task_h_load(struct task_struct *p)
 
 	return load;
 }
-#else
+# endif /* CONFIG_MTK_SCHED_CMP */
+
+static void update_h_load(long cpu)
+{
+	rcu_read_lock();
+	walk_tg_tree(tg_load_down, tg_nop, (void *)cpu);
+	rcu_read_unlock();
+}
+
+#else /* !CONFIG_FAIR_GROUP_SCHED */
+# ifdef CONFIG_MTK_SCHED_CMP
+static void update_blocked_averages(int cpu)
+{
+}
+# else
 static inline void update_shares(int cpu)
 {
 }
+# endif
 
 static inline void update_h_load(long cpu)
 {
 }
-
+# ifdef CONFIG_MTK_SCHED_CMP
+static unsigned long task_h_load(struct task_struct *p)
+{
+	return p->se.avg.load_avg_contrib;
+}
+# else
 static unsigned long task_h_load(struct task_struct *p)
 {
 	return p->se.load.weight;
 }
+# endif
 #endif
 
 /********** Helpers for find_busiest_group ************************/
@@ -4938,10 +5193,6 @@ struct sg_lb_stats {
 	unsigned long group_weight;
 	int group_imb; /* Is there an imbalance in the group ? */
 	int group_has_capacity; /* Is there extra capacity in the group? */
-#ifdef CONFIG_NUMA_BALANCING
-	unsigned int nr_numa_running;
-	unsigned int nr_preferred_running;
-#endif
 };
 
 /**
@@ -5257,11 +5508,19 @@ fix_small_capacity(struct sched_domain *sd, struct sched_group *group)
  * @balance: Should we balance.
  * @sgs: variable to hold the statistics for this group.
  */
+#ifdef CONFIG_MT_LOAD_BALANCE_PROFILER  
+static inline void update_sg_lb_stats(struct sched_domain *sd,
+			struct sched_group *group, int this_cpu,
+			enum cpu_idle_type idle, int load_idx,
+			int local_group, const struct cpumask *cpus,
+			int *balance, struct sg_lb_stats *sgs, struct lb_env *env)
+#else
 static inline void update_sg_lb_stats(struct sched_domain *sd,
 			struct sched_group *group, int this_cpu,
 			enum cpu_idle_type idle, int load_idx,
 			int local_group, const struct cpumask *cpus,
 			int *balance, struct sg_lb_stats *sgs)
+#endif
 {
 	unsigned long load, max_cpu_load, min_cpu_load, max_nr_running;
 	int i;
@@ -5295,14 +5554,15 @@ static inline void update_sg_lb_stats(struct sched_domain *sd,
 			}
 			if (min_cpu_load > load)
 				min_cpu_load = load;
+
+#ifdef CONFIG_MT_LOAD_BALANCE_PROFILER  
+			if((load_idx > 0) && (load == cpu_rq(i)->cpu_load[load_idx-1]))
+				mt_lbprof_stat_or(env->fail_reason, MT_LBPROF_HISTORY);
+#endif
 		}
 
 		sgs->group_load += load;
-		sgs->sum_nr_running += nr_running;
-#ifdef CONFIG_NUMA_BALANCING
-		sgs->nr_numa_running += rq->nr_numa_running;
-		sgs->nr_preferred_running += rq->nr_preferred_running;
-#endif
+		sgs->sum_nr_running += rq->nr_running;
 		sgs->sum_weighted_load += weighted_cpuload(i);
 		if (idle_cpu(i))
 			sgs->idle_cpus++;
@@ -5364,14 +5624,24 @@ static inline void update_sg_lb_stats(struct sched_domain *sd,
  * Determine if @sg is a busier group than the previously selected
  * busiest group.
  */
+#ifdef CONFIG_MT_LOAD_BALANCE_PROFILER
+static bool update_sd_pick_busiest(struct sched_domain *sd,
+				   struct sd_lb_stats *sds,
+				   struct sched_group *sg,
+				   struct sg_lb_stats *sgs,
+				   int this_cpu, struct lb_env *env)
+#else
 static bool update_sd_pick_busiest(struct sched_domain *sd,
 				   struct sd_lb_stats *sds,
 				   struct sched_group *sg,
 				   struct sg_lb_stats *sgs,
 				   int this_cpu)
+#endif
 {
-	if (sgs->avg_load <= sds->max_load)
+	if (sgs->avg_load <= sds->max_load) {
+		mt_lbprof_stat_or(env->fail_reason, MT_LBPROF_PICK_BUSIEST_FAIL_1);
 		return false;
+	}		
 
 	if (sgs->sum_nr_running > sgs->group_capacity)
 		return true;
@@ -5393,38 +5663,9 @@ static bool update_sd_pick_busiest(struct sched_domain *sd,
 			return true;
 	}
 
+	mt_lbprof_stat_or(env->fail_reason, MT_LBPROF_PICK_BUSIEST_FAIL_2);
 	return false;
 }
-
-#ifdef CONFIG_NUMA_BALANCING
-static inline enum fbq_type fbq_classify_group(struct sg_lb_stats *sgs)
-{
-	if (sgs->sum_nr_running > sgs->nr_numa_running)
-		return regular;
-	if (sgs->sum_nr_running > sgs->nr_preferred_running)
-		return remote;
-	return all;
-}
-
-static inline enum fbq_type fbq_classify_rq(struct rq *rq)
-{
-	if (rq->nr_running > rq->nr_numa_running)
-		return regular;
-	if (rq->nr_running > rq->nr_preferred_running)
-		return remote;
-	return all;
-}
-#else
-static inline enum fbq_type fbq_classify_group(struct sg_lb_stats *sgs)
-{
-	return all;
-}
-
-static inline enum fbq_type fbq_classify_rq(struct rq *rq)
-{
-	return regular;
-}
-#endif /* CONFIG_NUMA_BALANCING */
 
 /**
  * update_sd_lb_stats - Update sched_domain's statistics for load balancing.
@@ -5435,7 +5676,15 @@ static inline enum fbq_type fbq_classify_rq(struct rq *rq)
  * @balance: Should we balance.
  * @sds: variable to hold the statistics for this sched_domain.
  */
-static inline void update_sd_lb_stats(struct lb_env *env, struct sd_lb_stats *sds)
+#ifdef CONFIG_MT_LOAD_BALANCE_PROFILER 
+static inline void update_sd_lb_stats(struct sched_domain *sd, int this_cpu,
+			enum cpu_idle_type idle, const struct cpumask *cpus,
+			int *balance, struct sd_lb_stats *sds, struct lb_env *env)
+#else
+static inline void update_sd_lb_stats(struct sched_domain *sd, int this_cpu,
+			enum cpu_idle_type idle, const struct cpumask *cpus,
+			int *balance, struct sd_lb_stats *sds)
+#endif
 {
 	struct sched_domain *child = sd->child;
 	struct sched_group *sg = sd->groups;
@@ -5453,8 +5702,14 @@ static inline void update_sd_lb_stats(struct lb_env *env, struct sd_lb_stats *sd
 
 		local_group = cpumask_test_cpu(this_cpu, sched_group_cpus(sg));
 		memset(&sgs, 0, sizeof(sgs));
+#ifdef CONFIG_MT_LOAD_BALANCE_PROFILER 				
+		update_sg_lb_stats(sd, sg, this_cpu, idle, load_idx,
+				local_group, cpus, balance, &sgs, env);
+#else
 		update_sg_lb_stats(sd, sg, this_cpu, idle, load_idx,
 				local_group, cpus, balance, &sgs);
+
+#endif
 
 		if (local_group && !(*balance))
 			return;
@@ -5482,7 +5737,11 @@ static inline void update_sd_lb_stats(struct lb_env *env, struct sd_lb_stats *sd
 			sds->this_load_per_task = sgs.sum_weighted_load;
 			sds->this_has_capacity = sgs.group_has_capacity;
 			sds->this_idle_cpus = sgs.idle_cpus;
+#ifdef CONFIG_MT_LOAD_BALANCE_PROFILER				
+		} else if (update_sd_pick_busiest(sd, sds, sg, &sgs, this_cpu, env)) {
+#else
 		} else if (update_sd_pick_busiest(sd, sds, sg, &sgs, this_cpu)) {
+#endif 
 			sds->max_load = sgs.avg_load;
 			sds->busiest = sg;
 			sds->busiest_nr_running = sgs.sum_nr_running;
@@ -5496,10 +5755,7 @@ static inline void update_sd_lb_stats(struct lb_env *env, struct sd_lb_stats *sd
 
 		update_sd_power_savings_stats(sg, sds, local_group, &sgs);
 		sg = sg->next;
-	} while (sg != env->sd->groups);
-
-	if (env->sd->flags & SD_NUMA)
-		env->fbq_type = fbq_classify_group(&sds->busiest_stat);
+	} while (sg != sd->groups);
 }
 
 /**
@@ -5712,10 +5968,17 @@ static inline void calculate_imbalance(struct sd_lb_stats *sds, int this_cpu,
  *		   return the least loaded group whose CPUs can be
  *		   put to idle by rebalancing its tasks onto our group.
  */
+#ifdef CONFIG_MT_LOAD_BALANCE_PROFILER 
+static struct sched_group *
+find_busiest_group(struct sched_domain *sd, int this_cpu,
+		   unsigned long *imbalance, enum cpu_idle_type idle,
+		   const struct cpumask *cpus, int *balance, struct lb_env *env)
+#else
 static struct sched_group *
 find_busiest_group(struct sched_domain *sd, int this_cpu,
 		   unsigned long *imbalance, enum cpu_idle_type idle,
 		   const struct cpumask *cpus, int *balance)
+#endif
 {
 	struct sd_lb_stats sds;
 
@@ -5725,22 +5988,34 @@ find_busiest_group(struct sched_domain *sd, int this_cpu,
 	 * Compute the various statistics relavent for load balancing at
 	 * this level.
 	 */
+#ifdef CONFIG_MT_LOAD_BALANCE_PROFILER 	 
+	update_sd_lb_stats(sd, this_cpu, idle, cpus, balance, &sds, env);
+#else
 	update_sd_lb_stats(sd, this_cpu, idle, cpus, balance, &sds);
+#endif
 
 	/*
 	 * this_cpu is not the appropriate cpu to perform load balancing at
 	 * this level.
 	 */
-	if (!(*balance))
+	if (!(*balance)){
+		mt_lbprof_stat_or(env->fail_reason, MT_LBPROF_BALANCE);
 		goto ret;
+	}
 
 	if ((idle == CPU_IDLE || idle == CPU_NEWLY_IDLE) &&
 	    check_asym_packing(sd, &sds, this_cpu, imbalance))
 		return sds.busiest;
 
 	/* There is no busy sibling group to pull tasks from */
-	if (!sds.busiest || sds.busiest_nr_running == 0)
+	if (!sds.busiest || sds.busiest_nr_running == 0){
+		if(!sds.busiest){
+			mt_lbprof_stat_or(env->fail_reason, MT_LBPROF_NOBUSYG_BUSIEST_NO_TASK);
+		}else{
+			mt_lbprof_stat_or(env->fail_reason, MT_LBPROF_NOBUSYG_NO_BUSIEST);
+		}		
 		goto out_balanced;
+	}
 
 	sds.avg_load = (SCHED_POWER_SCALE * sds.total_load) / sds.total_pwr;
 
@@ -5761,15 +6036,19 @@ find_busiest_group(struct sched_domain *sd, int this_cpu,
 	 * If the local group is more busy than the selected busiest group
 	 * don't try and pull any tasks.
 	 */
-	if (sds.this_load >= sds.max_load)
+	if (sds.this_load >= sds.max_load){
+		mt_lbprof_stat_or(env->fail_reason, MT_LBPROF_NOBUSYG_NO_LARGER_THAN);		
 		goto out_balanced;
+	}
 
 	/*
 	 * Don't pull any tasks if this group is already above the domain
 	 * average load.
 	 */
-	if (sds.this_load >= sds.avg_load)
+	if (sds.this_load >= sds.avg_load){		
+		mt_lbprof_stat_or(env->fail_reason, MT_LBPROF_NOBUSYG_NO_LARGER_THAN);
 		goto out_balanced;
+	}
 
 	if (idle == CPU_IDLE) {
 		/*
@@ -5786,8 +6065,10 @@ find_busiest_group(struct sched_domain *sd, int this_cpu,
 		 * In the CPU_NEWLY_IDLE, CPU_NOT_IDLE cases, use
 		 * imbalance_pct to be conservative.
 		 */
-		if (100 * sds.max_load <= sd->imbalance_pct * sds.this_load)
+		if (100 * sds.max_load <= sd->imbalance_pct * sds.this_load){
+			mt_lbprof_stat_or(env->fail_reason, MT_LBPROF_NOBUSYG_CHECK_FAIL);	
 			goto out_balanced;
+		}
 	}
 
 force_balance:
@@ -5819,43 +6100,19 @@ find_busiest_queue(struct sched_domain *sd, struct sched_group *group,
 	unsigned long max_load = 0;
 	int i;
 
-	for_each_cpu_and(i, sched_group_cpus(group), env->cpus) {
-		unsigned long power, capacity, wl;
-		enum fbq_type rt;
+	for_each_cpu(i, sched_group_cpus(group)) {
+		unsigned long power = power_of(i);
+		unsigned long capacity = DIV_ROUND_CLOSEST(power,
+							   SCHED_POWER_SCALE);
+		unsigned long wl;
 
-		rq = cpu_rq(i);
-		rt = fbq_classify_rq(rq);
-
-		/*
-		 * We classify groups/runqueues into three groups:
-		 *  - regular: there are !numa tasks
-		 *  - remote:  there are numa tasks that run on the 'wrong' node
-		 *  - all:     there is no distinction
-		 *
-		 * In order to avoid migrating ideally placed numa tasks,
-		 * ignore those when there's better options.
-		 *
-		 * If we ignore the actual busiest queue to migrate another
-		 * task, the next balance pass can still reduce the busiest
-		 * queue by moving tasks around inside the node.
-		 *
-		 * If we cannot move enough load due to this classification
-		 * the next pass will adjust the group classification and
-		 * allow migration of more tasks.
-		 *
-		 * Both cases only affect the total convergence complexity.
-		 */
-		if (rt > env->fbq_type)
-			continue;
-
-		power = power_of(i);
-		capacity = DIV_ROUND_CLOSEST(power, SCHED_POWER_SCALE);
 		if (!capacity)
 			capacity = fix_small_capacity(sd, group);
 
 		if (!cpumask_test_cpu(i, cpus))
 			continue;
 
+		rq = cpu_rq(i);
 		wl = weighted_cpuload(i);
 
 		/*
@@ -5953,8 +6210,9 @@ static int load_balance(int this_cpu, struct rq *this_rq,
 		.dst_rq		= this_rq,
 		.idle		= idle,
 		.loop_break	= sched_nr_migrate_break,
-		.cpus		= cpus,
-		.fbq_type	= all,
+#ifdef CONFIG_MT_LOAD_BALANCE_PROFILER
+		.fail_reason= MT_LBPROF_NO_TRIGGER,
+#endif
 	};
 
 	cpumask_copy(cpus, cpu_active_mask);
@@ -5962,20 +6220,34 @@ static int load_balance(int this_cpu, struct rq *this_rq,
 	schedstat_inc(sd, lb_count[idle]);
 
 redo:
+#ifdef CONFIG_MT_LOAD_BALANCE_PROFILER	
 	group = find_busiest_group(sd, this_cpu, &imbalance, idle,
-				   cpus, balance);
+				   cpus, balance, &env);
+#else
+	group = find_busiest_group(sd, this_cpu, &imbalance, idle,
+			 	   cpus, balance);
+#endif
 
 	if (*balance == 0)
 		goto out_balanced;
 
 	if (!group) {
 		schedstat_inc(sd, lb_nobusyg[idle]);
+		if(mt_lbprof_test(env.fail_reason, MT_LBPROF_HISTORY)){
+			int tmp_cpu;
+			for_each_cpu(tmp_cpu, cpu_possible_mask){
+				if (tmp_cpu == this_rq->cpu)
+					continue;
+				mt_lbprof_update_state(tmp_cpu, MT_LBPROF_BALANCE_FAIL_STATE);
+			}
+		}		
 		goto out_balanced;
 	}
 
 	busiest = find_busiest_queue(sd, group, idle, imbalance, cpus);
 	if (!busiest) {
 		schedstat_inc(sd, lb_nobusyq[idle]);
+		mt_lbprof_stat_or(env.fail_reason, MT_LBPROF_NOBUSYQ);
 		goto out_balanced;
 	}
 
@@ -5996,13 +6268,28 @@ redo:
 		env.src_cpu	= busiest->cpu;
 		env.src_rq	= busiest;
 		env.loop_max	= min_t(unsigned long, sysctl_sched_nr_migrate, busiest->nr_running);
+#ifdef CONFIG_MT_LOAD_BALANCE_ENHANCEMENT
+		env.mt_check_cache_in_idle = 1;
+#endif
 
 more_balance:
 		local_irq_save(flags);
 		double_rq_lock(this_rq, busiest);
+#ifdef CONFIG_MTK_SCHED_CMP_TGS
+		env.loop_max	= min_t(unsigned long, sysctl_sched_nr_migrate, busiest->nr_running);
+#endif /* MTK_SCHED_CMP_TGS */
 		if (!env.loop)
 			update_h_load(env.src_cpu);
+
+#ifdef CONFIG_MTK_SCHED_CMP_TGS
+		if (sd->flags & SD_BALANCE_TG && !cpus_share_cache(env.src_cpu, env.dst_cpu))
+			ld_moved += move_tasks_tg(&env);
+		else
+			ld_moved += move_tasks(&env);
+#else /* !MTK_SCHED_CMP_TGS */
 		ld_moved += move_tasks(&env);
+#endif /* MTK_SCHED_CMP_TGS */
+
 		double_rq_unlock(this_rq, busiest);
 		local_irq_restore(flags);
 
@@ -6019,15 +6306,56 @@ more_balance:
 
 		/* All tasks on this runqueue were pinned by CPU affinity */
 		if (unlikely(env.flags & LBF_ALL_PINNED)) {
+			mt_lbprof_update_state(busiest->cpu, MT_LBPROF_ALLPINNED);
 			cpumask_clear_cpu(cpu_of(busiest), cpus);
 			if (!cpumask_empty(cpus))
 				goto redo;
 			goto out_balanced;
 		}
+		
+#ifdef CONFIG_MT_LOAD_BALANCE_ENHANCEMENT
+		if (!ld_moved && ((CPU_NEWLY_IDLE == idle) || (CPU_IDLE == idle) ) ) {
+#ifdef CONFIG_MT_LOAD_BALANCE_PROFILER
+			mt_lbprof_stat_set(env.fail_reason, MT_LBPROF_DO_LB);
+#endif
+			env.mt_check_cache_in_idle = 0;	
+			env.loop = 0;
+			local_irq_save(flags);
+			double_rq_lock(this_rq, busiest);
+			if (!env.loop)
+				update_h_load(env.src_cpu);				
+#ifdef CONFIG_MTK_SCHED_CMP_TGS
+			if (sd->flags & SD_BALANCE_TG && !cpus_share_cache(env.src_cpu, env.dst_cpu))
+				ld_moved = move_tasks_tg(&env);
+			else{
+				mt_sched_printf("load balance ensd=%lu, src=%d, dst=%d, load_move=%d",
+					sched_domain_span(sd)->bits[0], env.src_cpu, env.dst_cpu, env.load_move);
+				ld_moved = move_tasks(&env);
+			}
+#else /* !MTK_SCHED_CMP_TGS */
+			ld_moved = move_tasks(&env);
+#endif /* MTK_SCHED_CMP_TGS */
+			double_rq_unlock(this_rq, busiest);
+			local_irq_restore(flags);
+
+			/*
+		 	 * some other cpu did the load balance for us.
+		  	*/
+			if (ld_moved && this_cpu != smp_processor_id())
+				resched_cpu(this_cpu);			
+		}
+#endif		
 	}
 
 	if (!ld_moved) {
 		schedstat_inc(sd, lb_failed[idle]);
+		mt_lbprof_stat_or(env.fail_reason, MT_LBPROF_FAILED);
+		if ( mt_lbprof_test(env.fail_reason, MT_LBPROF_AFFINITY) ) {
+			mt_lbprof_update_state(busiest->cpu, MT_LBPROF_FAILURE_STATE);
+		}else if ( mt_lbprof_test(env.fail_reason, MT_LBPROF_CACHEHOT) ) {
+			mt_lbprof_update_state(busiest->cpu, MT_LBPROF_FAILURE_STATE);
+		}
+
 		/*
 		 * Increment the failure counter only on periodic balance.
 		 * We do not want newidle balance, which can be very
@@ -6036,6 +6364,7 @@ more_balance:
 		 */
 		if (idle != CPU_NEWLY_IDLE)
 			sd->nr_balance_failed++;
+		mt_lbprof_stat_inc(sd, mt_lbprof_nr_balance_failed);
 
 		if (need_active_balance(sd, idle, cpu_of(busiest), this_cpu)) {
 			raw_spin_lock_irqsave(&busiest->lock, flags);
@@ -6098,6 +6427,7 @@ out_balanced:
 	schedstat_inc(sd, lb_balanced[idle]);
 
 	sd->nr_balance_failed = 0;
+	mt_lbprof_stat_set(sd->mt_lbprof_nr_balance_failed, 0);
 
 out_one_pinned:
 	/* tune up the balancing interval */
@@ -6108,6 +6438,25 @@ out_one_pinned:
 
 	ld_moved = 0;
 out:
+	if (ld_moved){
+		mt_lbprof_stat_or(env.fail_reason, MT_LBPROF_SUCCESS);
+		mt_lbprof_stat_set(sd->mt_lbprof_nr_balance_failed, 0);
+	}	
+
+#ifdef CONFIG_MT_LOAD_BALANCE_PROFILER
+	if( CPU_NEWLY_IDLE == idle){
+		char strings[128]="";
+		snprintf(strings, 128, "%d:idle balance:%d:0x%x ", this_cpu, ld_moved, env.fail_reason);
+		mt_lbprof_rqinfo(strings);
+		trace_sched_lbprof_log(strings);
+	}else{
+		char strings[128]="";
+		snprintf(strings, 128, "%d:periodic balance:%d:0x%x ", this_cpu, ld_moved, env.fail_reason);
+		mt_lbprof_rqinfo(strings);
+		trace_sched_lbprof_log(strings);
+	}
+#endif
+
 	return ld_moved;
 }
 
@@ -6119,19 +6468,50 @@ void idle_balance(int this_cpu, struct rq *this_rq)
 {
 	struct sched_domain *sd;
 	int pulled_task = 0;
-	unsigned long next_balance = jiffies + HZ;
+	unsigned long next_balance = jiffies + HZ;	
+#if defined(CONFIG_MT_LOAD_BALANCE_ENHANCEMENT) || defined(CONFIG_MT_LOAD_BALANCE_PROFILER)
+	unsigned long counter = 0;
+#endif
 
 	this_rq->idle_stamp = this_rq->clock;
 
-	if (this_rq->avg_idle < sysctl_sched_migration_cost)
+	mt_lbprof_update_state_has_lock(this_cpu, MT_LBPROF_UPDATE_STATE);
+#ifdef CONFIG_MT_LOAD_BALANCE_ENHANCEMENT
+	#ifdef CONFIG_LOCAL_TIMERS
+		counter = localtimer_get_counter();
+		if ( counter >= 260000 )  // 20ms
+			goto must_do;
+		if ( time_before(jiffies + 2, this_rq->next_balance) )	// 20ms
+			goto must_do;
+	#endif
+#endif
+
+	if (this_rq->avg_idle < sysctl_sched_migration_cost){
+#if defined(CONFIG_MT_LOAD_BALANCE_PROFILER)
+		char strings[128]="";
+		mt_lbprof_update_state_has_lock(this_cpu, MT_LBPROF_ALLOW_UNBLANCE_STATE);
+		snprintf(strings, 128, "%d:idle balance bypass: %llu %lu ", this_cpu, this_rq->avg_idle, counter);
+		mt_lbprof_rqinfo(strings);
+		trace_sched_lbprof_log(strings);
+#endif		
 		return;
+	}
+
+#ifdef CONFIG_MT_LOAD_BALANCE_ENHANCEMENT
+	must_do:
+#endif
 
 	/*
 	 * Drop the rq->lock, but keep IRQ/preempt disabled.
 	 */
 	raw_spin_unlock(&this_rq->lock);
 
+	mt_lbprof_update_status();
+#ifdef CONFIG_MTK_SCHED_CMP
+	update_blocked_averages(this_cpu);
+#else
 	update_shares(this_cpu);
+#endif
 	rcu_read_lock();
 	for_each_domain(this_cpu, sd) {
 		unsigned long interval;
@@ -6157,13 +6537,6 @@ void idle_balance(int this_cpu, struct rq *this_rq)
 	rcu_read_unlock();
 
 	raw_spin_lock(&this_rq->lock);
-
-	/*
-	 * While browsing the domains, we released the rq lock.
-	 * A task could have be enqueued in the meantime
-	 */
-	if (this_rq->nr_running && !pulled_task)
-		return;
 
 	if (pulled_task || time_after(jiffies, this_rq->next_balance)) {
 		/*
@@ -6307,7 +6680,30 @@ static int find_new_ilb(int cpu)
 	int ilb = cpumask_first(nohz.idle_cpus_mask);
 	struct sched_group *ilbg;
 	struct sched_domain *sd;
+#ifdef CONFIG_MTK_SCHED_CMP_TGS	
+	int new_ilb;
+#endif
 
+#ifdef CONFIG_MTK_SCHED_CMP_TGS
+	/* Find nohz balancing to occur in the same cluster firstly */
+	if(per_cpu(cmp_cpu_domain, cpu) != NULL)
+	{
+		//Find idle cpu with online one
+		new_ilb = cpumask_first_and(nohz.idle_cpus_mask,
+		          	&cmp_cpu_domain(cpu)->cpus);					
+		if (new_ilb < nr_cpu_ids && idle_cpu(new_ilb))
+		{
+#ifdef CONFIG_MTK_SCHED_CMP_POWER_AWARE_CONTROLLER
+			if(new_ilb != ilb)
+			{
+				mt_sched_printf("[PA]find_new_ilb(cpu%x), new_ilb = %d, ilb = %d\n", cpu, new_ilb, ilb);
+				AVOID_WAKE_UP_FROM_CPUX_TO_CPUY_COUNT[cpu][ilb]++;
+			}
+#endif				
+			return new_ilb;
+		}			
+	}
+#endif 
 	/*
 	 * Have idle load balancer selection from semi-idle packages only
 	 * when power-aware load balancing is enabled
@@ -6487,7 +6883,11 @@ static void rebalance_domains(int cpu, enum cpu_idle_type idle)
 	int update_next_balance = 0;
 	int need_serialize;
 
+#ifdef CONFIG_MTK_SCHED_CMP
+	update_blocked_averages(cpu);
+#else
 	update_shares(cpu);
+#endif
 
 	rcu_read_lock();
 	for_each_domain(cpu, sd) {
@@ -6575,7 +6975,11 @@ static void nohz_idle_balance(int this_cpu, enum cpu_idle_type idle)
 
 		raw_spin_lock_irq(&this_rq->lock);
 		update_rq_clock(this_rq);
+#ifdef CONFIG_MTK_SCHED_CMP
 		update_idle_cpu_load(this_rq);
+#else
+		update_cpu_load(this_rq);
+#endif
 		raw_spin_unlock_irq(&this_rq->lock);
 
 		rebalance_domains(balance_cpu, CPU_IDLE);
@@ -6696,19 +7100,15 @@ void trigger_load_balance(struct rq *rq, int cpu)
 #endif
 }
 
+
 static void rq_online_fair(struct rq *rq)
 {
 	update_sysctl();
-
-	update_runtime_enabled(rq);
 }
 
 static void rq_offline_fair(struct rq *rq)
 {
 	update_sysctl();
-
-	/* Ensure any throttled groups are reachable by pick_next_task */
-	unthrottle_offline_cfs_rqs(rq);
 }
 
 #endif /* CONFIG_SMP */
@@ -6823,8 +7223,8 @@ static void switched_from_fair(struct rq *rq, struct task_struct *p)
 		place_entity(cfs_rq, se, 0);
 		se->vruntime -= cfs_rq->min_vruntime;
 	}
-
-#if defined(CONFIG_FAIR_GROUP_SCHED) && defined(CONFIG_SMP)
+#ifdef CONFIG_MTK_SCHED_CMP
+#ifdef CONFIG_SMP
 	/*
 	* Remove our load from contribution when we leave sched_fair
 	* and ensure we don't carry in an old decay_count if we
@@ -6836,6 +7236,7 @@ static void switched_from_fair(struct rq *rq, struct task_struct *p)
 		subtract_blocked_load_contrib(cfs_rq,
 				p->se.avg.load_avg_contrib);
 	}
+#endif
 #endif
 }
 
@@ -6854,8 +7255,21 @@ static void switched_to_fair(struct rq *rq, struct task_struct *p)
 	 */
 	if (rq->curr == p)
 		resched_task(rq->curr);
-	else
-		check_preempt_curr(rq, p, 0);
+	else{
+		/*
+		When task p change priority form RT to normal priority 
+		in switch_from_rt(), it might call pull_rt_task
+		and potentially double_lock_balance will unlock rq.
+		Task p might migrate to other CPU and result in task p is NOT at rq.
+		In this case, it is not necessary to check preempt for rq. 
+		(Because task p is NOT at rq anymore)
+		and the migrate flow for task p will check preempt in enqueue flow.
+		So bypass the check_preempt_curr.
+		 */
+		if (rq == task_rq(p)) {
+			check_preempt_curr(rq, p, 0);
+		}
+	}
 }
 
 /* Account for a task changing its policy or group.
@@ -6883,16 +7297,20 @@ void init_cfs_rq(struct cfs_rq *cfs_rq)
 #ifndef CONFIG_64BIT
 	cfs_rq->min_vruntime_copy = cfs_rq->min_vruntime;
 #endif
-#if defined(CONFIG_FAIR_GROUP_SCHED) && defined(CONFIG_SMP)
+#ifdef CONFIG_MTK_SCHED_CMP
+#ifdef CONFIG_SMP
 	atomic64_set(&cfs_rq->decay_counter, 1);
 	atomic_long_set(&cfs_rq->removed_load, 0);
+#endif
 #endif
 }
 
 #ifdef CONFIG_FAIR_GROUP_SCHED
 static void task_move_group_fair(struct task_struct *p, int on_rq)
 {
+# ifdef CONFIG_MTK_SCHED_CMP
 	struct cfs_rq *cfs_rq;
+# endif
 	/*
 	 * If the task was not on the rq at the time of this cgroup movement
 	 * it must have been asleep, sleeping tasks keep their ->vruntime
@@ -6924,6 +7342,7 @@ static void task_move_group_fair(struct task_struct *p, int on_rq)
 	if (!on_rq)
 		p->se.vruntime -= cfs_rq_of(&p->se)->min_vruntime;
 	set_task_rq(p, task_cpu(p));
+#ifdef CONFIG_MTK_SCHED_CMP
 	if (!on_rq) {
 		cfs_rq = cfs_rq_of(&p->se);
 		p->se.vruntime += cfs_rq->min_vruntime;
@@ -6937,6 +7356,10 @@ static void task_move_group_fair(struct task_struct *p, int on_rq)
 		cfs_rq->blocked_load_avg += p->se.avg.load_avg_contrib;
 #endif
 	}
+#else /* !CONFIG_MTK_SCHED_CMP */
+	if (!on_rq)
+		p->se.vruntime += cfs_rq_of(&p->se)->min_vruntime;
+#endif
 }
 
 void free_fair_sched_group(struct task_group *tg)
@@ -7021,9 +7444,11 @@ void init_tg_cfs_entry(struct task_group *tg, struct cfs_rq *cfs_rq,
 
 	cfs_rq->tg = tg;
 	cfs_rq->rq = rq;
+#ifndef CONFIG_MTK_SCHED_CMP
 #ifdef CONFIG_SMP
 	/* allow initial update_cfs_load() to truncate */
 	cfs_rq->load_stamp = 1;
+#endif
 #endif
 	init_cfs_rq_runtime(cfs_rq);
 
@@ -7126,8 +7551,9 @@ const struct sched_class fair_sched_class = {
 
 #ifdef CONFIG_SMP
 	.select_task_rq		= select_task_rq_fair,
+#ifdef CONFIG_MTK_SCHED_CMP
 	.migrate_task_rq	= migrate_task_rq_fair,
-
+#endif
 	.rq_online		= rq_online_fair,
 	.rq_offline		= rq_offline_fair,
 

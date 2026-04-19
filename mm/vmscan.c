@@ -43,6 +43,8 @@
 #include <linux/sysctl.h>
 #include <linux/oom.h>
 #include <linux/prefetch.h>
+//Google Patch
+//https://android.googlesource.com/kernel/common/+/29b8a347fcba8a7df5478f746f1d2a422e294190%5E%21/#F0
 #include <linux/debugfs.h>
 
 #include <asm/tlbflush.h>
@@ -156,6 +158,7 @@ struct mem_cgroup_zone {
  * From 0 .. 100.  Higher means more swappy.
  */
 int vm_swappiness = 60;
+EXPORT_SYMBOL(vm_swappiness);
 long vm_total_pages;	/* The total number of pages which the VM controls */
 
 static LIST_HEAD(shrinker_list);
@@ -202,6 +205,8 @@ static unsigned long zone_nr_lru_pages(struct mem_cgroup_zone *mz,
 
 	return zone_page_state(mz->zone, NR_LRU_BASE + lru);
 }
+//Google Patch
+//https://android.googlesource.com/kernel/common/+/29b8a347fcba8a7df5478f746f1d2a422e294190%5E%21/#F0
 
 struct dentry *debug_file;
 
@@ -215,7 +220,6 @@ static int debug_shrinker_show(struct seq_file *s, void *unused)
 
 	down_read(&shrinker_rwsem);
 	list_for_each_entry(shrinker, &shrinker_list, list) {
-		char name[64];
 		int num_objs;
 
 		num_objs = shrinker->shrink(shrinker, &sc);
@@ -237,6 +241,8 @@ static const struct file_operations debug_shrinker_fops = {
         .release = single_release,
 };
 
+
+
 /*
  * Add a shrinker callback to be called from the vm
  */
@@ -249,6 +255,9 @@ void register_shrinker(struct shrinker *shrinker)
 }
 EXPORT_SYMBOL(register_shrinker);
 
+//Google Patch
+//https://android.googlesource.com/kernel/common/+/29b8a347fcba8a7df5478f746f1d2a422e294190%5E%21/#F0
+
 static int __init add_shrinker_debug(void)
 {
 	debugfs_create_file("shrinker", 0644, NULL, NULL,
@@ -257,6 +266,7 @@ static int __init add_shrinker_debug(void)
 }
 
 late_initcall(add_shrinker_debug);
+
 
 /*
  * Remove one
@@ -1932,6 +1942,27 @@ static int vmscan_swappiness(struct mem_cgroup_zone *mz,
 	return mem_cgroup_swappiness(mz->mem_cgroup);
 }
 
+#if defined(CONFIG_ZRAM) && defined(MTK_LCA_RAM_OPTIMIZE)
+// vmscan debug
+static int vmscan_swap_sum = 200;
+static int vmscan_swap_file_ratio = 1;
+module_param_named(swap_sum, vmscan_swap_sum, int, S_IRUGO | S_IWUSR);
+module_param_named(swap_file_ratio, vmscan_swap_file_ratio, int, S_IRUGO | S_IWUSR);
+
+static int vmscan_scan_file_sum = 0;
+static int vmscan_scan_anon_sum = 0;
+static int vmscan_recent_scanned_anon = 0;
+static int vmscan_recent_scanned_file = 0;
+static int vmscan_recent_rotated_anon = 0;
+static int vmscan_recent_rotated_file = 0;
+module_param_named(scan_file_sum, vmscan_scan_file_sum, int, S_IRUGO);
+module_param_named(scan_anon_sum, vmscan_scan_anon_sum, int, S_IRUGO);
+module_param_named(recent_scanned_anon, vmscan_recent_scanned_anon, int, S_IRUGO);
+module_param_named(recent_scanned_file, vmscan_recent_scanned_file, int, S_IRUGO);
+module_param_named(recent_rotated_anon, vmscan_recent_rotated_anon, int, S_IRUGO);
+module_param_named(recent_rotated_file, vmscan_recent_rotated_file, int, S_IRUGO);
+#endif // CONFIG_ZRAM
+
 /*
  * Determine how aggressively the anon and file LRU lists should be
  * scanned.  The relative value of each set of LRU lists is determined
@@ -1997,8 +2028,18 @@ static void get_scan_count(struct mem_cgroup_zone *mz, struct scan_control *sc,
 	 * With swappiness at 100, anonymous and file have the same priority.
 	 * This scanning priority is essentially the inverse of IO cost.
 	 */
+#if defined(CONFIG_ZRAM) && defined(MTK_LCA_RAM_OPTIMIZE)
+    if (vmscan_swap_file_ratio) {
+	    anon_prio = (vmscan_swappiness(mz, sc) * anon) / (anon + file + 1);
+	    file_prio = (vmscan_swap_sum - vmscan_swappiness(mz, sc)) * file / (anon + file + 1);
+	} else {
+	    anon_prio = vmscan_swappiness(mz, sc);
+	    file_prio = vmscan_swap_sum - vmscan_swappiness(mz, sc);
+    }
+#else // CONFIG_ZRAM
 	anon_prio = vmscan_swappiness(mz, sc);
 	file_prio = 200 - vmscan_swappiness(mz, sc);
+#endif // CONFIG_ZRAM
 
 	/*
 	 * OK, so we have swap space and a fair amount of page cache
@@ -2070,8 +2111,10 @@ static inline bool should_continue_reclaim(struct mem_cgroup_zone *mz,
 	unsigned long pages_for_compaction;
 	unsigned long inactive_lru_pages;
 
+#if 0	// This will cause too aggressive memory reclaim
 	if (nr_reclaimed && nr_scanned && sc->nr_to_reclaim >= sc->nr_reclaimed)
 		return true;
+#endif
 
 	/* If not in reclaim/compaction mode, stop */
 	if (!(sc->reclaim_mode & RECLAIM_MODE_COMPACTION))
@@ -2425,16 +2468,12 @@ static unsigned long do_try_to_free_pages(struct zonelist *zonelist,
 		 */
 		if (global_reclaim(sc)) {
 			unsigned long lru_pages = 0;
-
-			nodes_clear(shrink->nodes_to_scan);
 			for_each_zone_zonelist(zone, z, zonelist,
 					gfp_zone(sc->gfp_mask)) {
 				if (!cpuset_zone_allowed_hardwall(zone, GFP_KERNEL))
 					continue;
 
 				lru_pages += zone_reclaimable_pages(zone);
-				node_set(zone_to_nid(zone),
-					 shrink->nodes_to_scan);
 			}
 
 			shrink_slab(shrink, sc->nr_scanned, lru_pages);
@@ -2710,124 +2749,7 @@ static bool sleeping_prematurely(pg_data_t *pgdat, int order, long remaining,
 	if (order)
 		return !pgdat_balanced(pgdat, balanced, classzone_idx);
 	else
-		return true;
-}
-
-/*
- * Prepare kswapd for sleeping. This verifies that there are no processes
- * waiting in throttle_direct_reclaim() and that watermarks have been met.
- *
- * Returns true if kswapd is ready to sleep
- */
-static bool prepare_kswapd_sleep(pg_data_t *pgdat, int order, long remaining,
-					int classzone_idx)
-{
-	/* If a direct reclaimer woke kswapd within HZ/10, it's premature */
-	if (remaining)
-		return false;
-
-	/*
-	 * There is a potential race between when kswapd checks its watermarks
-	 * and a process gets throttled. There is also a potential race if
-	 * processes get throttled, kswapd wakes, a large process exits therby
-	 * balancing the zones that causes kswapd to miss a wakeup. If kswapd
-	 * is going to sleep, no process should be sleeping on pfmemalloc_wait
-	 * so wake them now if necessary. If necessary, processes will wake
-	 * kswapd and get throttled again
-	 */
-	if (waitqueue_active(&pgdat->pfmemalloc_wait)) {
-		wake_up(&pgdat->pfmemalloc_wait);
-		return false;
-	}
-
-	return pgdat_balanced(pgdat, order, classzone_idx);
-}
-
-/*
- * kswapd shrinks the zone by the number of pages required to reach
- * the high watermark.
- *
- * Returns true if kswapd scanned at least the requested number of pages to
- * reclaim or if the lack of progress was due to pages under writeback.
- * This is used to determine if the scanning priority needs to be raised.
- */
-static bool kswapd_shrink_zone(struct zone *zone,
-			       int classzone_idx,
-			       struct scan_control *sc,
-			       unsigned long lru_pages,
-			       unsigned long *nr_attempted)
-{
-	unsigned long nr_slab;
-	int testorder = sc->order;
-	unsigned long balance_gap;
-	struct reclaim_state *reclaim_state = current->reclaim_state;
-	struct shrink_control shrink = {
-		.gfp_mask = sc->gfp_mask,
-	};
-	bool lowmem_pressure;
-
-	/* Reclaim above the high watermark. */
-	sc->nr_to_reclaim = max(SWAP_CLUSTER_MAX, high_wmark_pages(zone));
-
-	/*
-	 * Kswapd reclaims only single pages with compaction enabled. Trying
-	 * too hard to reclaim until contiguous free pages have become
-	 * available can hurt performance by evicting too much useful data
-	 * from memory. Do not reclaim more than needed for compaction.
-	 */
-	if (IS_ENABLED(CONFIG_COMPACTION) && sc->order &&
-			compaction_suitable(zone, sc->order) !=
-				COMPACT_SKIPPED)
-		testorder = 0;
-
-	/*
-	 * We put equal pressure on every zone, unless one zone has way too
-	 * many pages free already. The "too many pages" is defined as the
-	 * high wmark plus a "gap" where the gap is either the low
-	 * watermark or 1% of the zone, whichever is smaller.
-	 */
-	balance_gap = min(low_wmark_pages(zone),
-		(zone->managed_pages + KSWAPD_ZONE_BALANCE_GAP_RATIO-1) /
-		KSWAPD_ZONE_BALANCE_GAP_RATIO);
-
-	/*
-	 * If there is no low memory pressure or the zone is balanced then no
-	 * reclaim is necessary
-	 */
-	lowmem_pressure = (buffer_heads_over_limit && is_highmem(zone));
-	if (!lowmem_pressure && zone_balanced(zone, testorder,
-						balance_gap, classzone_idx))
-		return true;
-
-	shrink_zone(zone, sc);
-	nodes_clear(shrink.nodes_to_scan);
-	node_set(zone_to_nid(zone), shrink.nodes_to_scan);
-
-	reclaim_state->reclaimed_slab = 0;
-	nr_slab = shrink_slab(&shrink, sc->nr_scanned, lru_pages);
-	sc->nr_reclaimed += reclaim_state->reclaimed_slab;
-
-	/* Account for the number of pages attempted to reclaim */
-	*nr_attempted += sc->nr_to_reclaim;
-
-	if (nr_slab == 0 && !zone_reclaimable(zone))
-		zone->all_unreclaimable = 1;
-
-	zone_clear_flag(zone, ZONE_WRITEBACK);
-
-	/*
-	 * If a zone reaches its high watermark, consider it to be no longer
-	 * congested. It's possible there are dirty pages backed by congested
-	 * BDIs but as pressure is relieved, speculatively avoid congestion
-	 * waits.
-	 */
-	if (!zone->all_unreclaimable &&
-	    zone_balanced(zone, testorder, 0, classzone_idx)) {
-		zone_clear_flag(zone, ZONE_CONGESTED);
-		zone_clear_flag(zone, ZONE_TAIL_LRU_DIRTY);
-	}
-
-	return sc->nr_scanned >= sc->nr_to_reclaim;
+		return !all_zones_ok;
 }
 
 /*
@@ -3426,8 +3348,14 @@ unsigned long shrink_memory_mask(unsigned long nr_to_reclaim, gfp_t mask)
 }
 EXPORT_SYMBOL_GPL(shrink_memory_mask);
 
+#ifdef CONFIG_MTKPASR
+extern void shrink_mtkpasr_all(void);
+#endif
 unsigned long shrink_all_memory(unsigned long nr_to_reclaim)
 {
+#ifdef CONFIG_MTKPASR
+	shrink_mtkpasr_all();
+#endif
 	return shrink_memory_mask(nr_to_reclaim, GFP_HIGHUSER_MOVABLE);
 }
 EXPORT_SYMBOL_GPL(shrink_all_memory);
@@ -3479,6 +3407,11 @@ int kswapd_run(int nid)
 	return ret;
 }
 
+        /*
+         * kernel patch
+         * commit: 0e343dbe08acb440f7914d989bcc32c1d1576735
+         * https://android.googlesource.com/kernel/common/+/0e343dbe08acb440f7914d989bcc32c1d1576735%5E!/#F0
+         */
 /*
  * Called by memory hotplug when all memory in a node is offlined.  Caller must
  * hold lock_memory_hotplug().
@@ -3487,6 +3420,8 @@ void kswapd_stop(int nid)
 {
 	struct task_struct *kswapd = NODE_DATA(nid)->kswapd;
 
+	//if (kswapd)
+	//	kthread_stop(kswapd);
 	if (kswapd) {
 		kthread_stop(kswapd);
 		NODE_DATA(nid)->kswapd = NULL;
@@ -3636,9 +3571,10 @@ static int __zone_reclaim(struct zone *zone, gfp_t gfp_mask, unsigned int order)
 		 * number of slab pages and shake the slab until it is reduced
 		 * by the same nr_pages that we used for reclaiming unmapped
 		 * pages.
+		 *
+		 * Note that shrink_slab will free memory on all zones and may
+		 * take a long time.
 		 */
-		nodes_clear(shrink.nodes_to_scan);
-		node_set(zone_to_nid(zone), shrink.nodes_to_scan);
 		for (;;) {
 			unsigned long lru_pages = zone_reclaimable_pages(zone);
 
@@ -3735,7 +3671,6 @@ int zone_reclaim(struct zone *zone, gfp_t gfp_mask, unsigned int order)
  */
 int page_evictable(struct page *page, struct vm_area_struct *vma)
 {
-
 	if (mapping_unevictable(page_mapping(page)))
 		return 0;
 
@@ -3861,5 +3796,246 @@ int scan_unevictable_register_node(struct node *node)
 void scan_unevictable_unregister_node(struct node *node)
 {
 	device_remove_file(&node->dev, &dev_attr_scan_unevictable_pages);
+}
+#endif
+
+#ifdef CONFIG_MTKPASR
+
+extern void free_hot_cold_page(struct page *page, int cold);
+
+/* Isolate pages for PASR */
+#ifdef CONFIG_MTKPASR_ALLEXTCOMP
+int mtkpasr_isolate_page(struct page *page, int check_swap)
+#else
+int mtkpasr_isolate_page(struct page *page)
+#endif
+{
+	struct zone *zone = page_zone(page);
+	unsigned long flags;
+	isolate_mode_t mode = ISOLATE_ACTIVE|ISOLATE_INACTIVE|ISOLATE_ASYNC_MIGRATE;	// All LRUs except PageUnevictable
+
+	/* Lock this zone - USE trylock version! */
+	if (!spin_trylock_irqsave(&zone->lru_lock, flags)) {
+		printk(KERN_ALERT"\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n");
+		printk(KERN_ALERT"[%s][%d] Failed to lock this zone!\n",__FUNCTION__,__LINE__);
+		printk(KERN_ALERT"\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n");
+		return -EAGAIN;
+	}
+
+#ifdef CONFIG_MTKPASR_ALLEXTCOMP
+	/* Check whether we should handle SwapBacked, SwapCache pages */
+	if (check_swap) {
+		if (PageSwapBacked(page) || PageSwapCache(page)) {
+			spin_unlock_irqrestore(&zone->lru_lock, flags);
+			return -EACCES;
+		}
+	}
+#endif
+
+	/* Try to isolate this page */
+	if (__isolate_lru_page(page, mode, 0) != 0) {
+		spin_unlock_irqrestore(&zone->lru_lock, flags);
+		return -EACCES;
+	}
+	
+	/* Successfully isolated */
+	del_page_from_lru_list(zone, page, page_lru(page));
+	
+	/* Unlock this zone */
+	spin_unlock_irqrestore(&zone->lru_lock, flags);
+
+	return 0;
+}
+
+/* Drop page (in File/Anon LRUs) (Imitate the behavior of shrink_page_list) */
+/* If returns error, caller needs to putback page by itself. */
+int mtkpasr_drop_page(struct page *page)
+{
+	int ret;
+	unsigned long vm_flags = 0x0;
+	bool active = false;
+	struct address_space *mapping;
+	enum ttu_flags unmap_flags = TTU_UNMAP;
+
+	/* Suitable scan control */
+	struct scan_control sc = {
+		.gfp_mask = GFP_KERNEL,
+		.order = PAGE_ALLOC_COSTLY_ORDER + 1, 
+		.reclaim_mode = RECLAIM_MODE_SINGLE|RECLAIM_MODE_SYNC,	// We only handle "SwapBacked" pages in this reclaim_mode!
+	};
+
+	/* Try to isolate this page */
+#ifdef CONFIG_MTKPASR_ALLEXTCOMP
+	ret = mtkpasr_isolate_page(page, 0x1);
+#else
+	ret = mtkpasr_isolate_page(page);
+#endif
+	if (ret) {
+		return ret;
+	}
+	
+	/* Check whether it is evictable! */
+	if (unlikely(!page_evictable(page, NULL))) {
+		putback_lru_page(page);
+		return -EACCES;
+	}
+
+	/* If it is Active, reference and deactivate it */
+	if (PageActive(page)) {
+		active = TestClearPageActive(page);
+	}
+
+	/* If we fail to lock this page, ignore it */	
+	if (!trylock_page(page)) {
+		goto putback;
+	}
+	
+	/* If page is in writeback, we don't handle it here! */
+	if (PageWriteback(page)) {
+		goto unlock;
+	}
+	
+	/*
+	 * Anonymous process memory has backing store?
+	 * Try to allocate it some swap space here.
+	 */
+	if (PageAnon(page) && !PageSwapCache(page)) {
+		/* Check whether we have enough free memory */
+		/* Ok! It is safe to add this page to swap. */
+		if (!add_to_swap(page)){
+			goto unlock;
+		}
+	}
+	
+	/* We don't handle dirty file cache here (Related devices may be suspended) */
+	if (page_is_file_cache(page)) {
+		/* How do we handle pages in VM_EXEC vmas? */
+		if ((vm_flags & VM_EXEC)) {
+			goto unlock;
+		}
+		/* We don't handle dirty file pages! */
+		if (PageDirty(page)) {
+#ifdef CONFIG_MTKPASR_DEBUG 
+			printk(KERN_ALERT "\n\n\n\n\n\n [%s][%d]\n\n\n\n\n\n",__FUNCTION__,__LINE__);
+#endif
+			goto unlock;
+		}
+	}
+		
+	/*
+	 * The page is mapped into the page tables of one or more
+	 * processes. Try to unmap it here.
+	 */
+	mapping = page_mapping(page);
+	if (page_mapped(page) && mapping) {
+#if 0
+		/* Indicate unmap action for SwapBacked pages */
+		if (PageSwapBacked(page)) {
+			unmap_flags |= TTU_IGNORE_ACCESS; 
+		}
+#endif
+		/* To unmap */
+		switch (try_to_unmap(page, unmap_flags)) {
+		case SWAP_SUCCESS:
+			/* try to free the page below */
+			break;
+		case SWAP_FAIL:
+			goto restore_swap;
+		case SWAP_AGAIN:
+			goto restore_swap;
+		case SWAP_MLOCK:
+			goto restore_swap;
+
+		}
+	}
+	
+	/* Check whether it is dirtied. 
+	 * We have filtered out dirty file pages above. (IMPORTANT!)
+	 * "VM_BUG_ON(!PageSwapBacked(page))"
+	 * */
+	if (PageDirty(page)) {
+		/* Page is dirty, try to write it out here */
+		/* It's ok for zram swap! */
+		/* Should we need to apply GFP_IOFS? */
+		switch (pageout(page, mapping, &sc)) {
+		case PAGE_SUCCESS:
+			if (PageWriteback(page)) {
+				goto putback;
+			}
+			if (PageDirty(page)) {
+				goto putback;
+			}
+
+			/*
+			 * A synchronous write - probably a ramdisk.  Go
+			 * ahead and try to reclaim the page.
+			 */
+			if (!trylock_page(page)) {
+				goto putback;
+			}
+			if (PageDirty(page) || PageWriteback(page)) {
+				goto unlock;
+			}
+			mapping = page_mapping(page);
+		case PAGE_CLEAN:
+			/* try to free the page below */
+			break;
+		default:
+#ifdef CONFIG_MTKPASR_DEBUG 
+			printk(KERN_ALERT "\n\n\n\n\n\n [%s][%d]\n\n\n\n\n\n",__FUNCTION__,__LINE__);
+#endif
+			goto restore_unmap;
+		}
+	}
+
+	/* Release buffer */
+	if (page_has_private(page)) {
+		if (!try_to_release_page(page, sc.gfp_mask)) {
+			goto unlock;
+		}
+		if (!mapping && page_count(page) == 1) {
+			unlock_page(page);
+			if (put_page_testzero(page)) {
+				goto freeit;
+			} else {
+				/* Race! TOCHECK */
+				printk(KERN_ALERT "\n\n\n\n\n\n [%s][%d] RACE!!\n\n\n\n\n\n",__FUNCTION__,__LINE__);
+				goto notask;
+			}
+		}
+	}
+	if (!mapping || !__remove_mapping(mapping, page)) {
+		goto unlock;
+	}
+		
+	__clear_page_locked(page);
+
+freeit:
+	free_hot_cold_page(page, 0);
+	return 0;	
+
+restore_unmap:
+	/* Do something */
+
+restore_swap:
+	if (PageSwapCache(page))
+		try_to_free_swap(page);
+
+unlock:
+	unlock_page(page);
+
+putback:	
+	/* Activate it again if needed! */
+	if (active)
+		SetPageActive(page);
+	
+	/* We don't putback them to corresponding LRUs, because we want to do more tasks outside this function!
+	putback_lru_page(page); */
+
+	/* Failedly dropped pages. Do migration! */
+	return -EBUSY;
+
+notask:
+	return 0;
 }
 #endif

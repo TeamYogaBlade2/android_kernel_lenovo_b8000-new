@@ -1,21 +1,12 @@
 /*
- * fs/sdcardfs/lookup.c
- *
- * Copyright (c) 2013 Samsung Electronics Co. Ltd
- *   Authors: Daeho Jeong, Woojoong Lee, Seunghwan Hyun,
- *               Sunghwan Yun, Sungjong Seo
- *
- * This program has been developed as a stackable file system based on
- * the WrapFS which written by
- *
  * Copyright (c) 1998-2011 Erez Zadok
- * Copyright (c) 2009     Shrikar Archak
+ * Copyright (c) 2009	   Shrikar Archak
  * Copyright (c) 2003-2011 Stony Brook University
  * Copyright (c) 2003-2011 The Research Foundation of SUNY
  *
- * This file is dual licensed.  It may be redistributed and/or modified
- * under the terms of the Apache 2.0 License OR version 2 of the GNU
- * General Public License.
+ * This program is free software; you can redistribute it and/or modify
+ * it under the terms of the GNU General Public License version 2 as
+ * published by the Free Software Foundation.
  */
 
 #include "sdcardfs.h"
@@ -64,17 +55,10 @@ int new_dentry_private_data(struct dentry *dentry)
 	return 0;
 }
 
-struct inode_data {
-	struct inode *lower_inode;
-	userid_t id;
-};
-
-static int sdcardfs_inode_test(struct inode *inode, void *candidate_data/*void *candidate_lower_inode*/)
+static int sdcardfs_inode_test(struct inode *inode, void *candidate_lower_inode)
 {
 	struct inode *current_lower_inode = sdcardfs_lower_inode(inode);
-	userid_t current_userid = SDCARDFS_I(inode)->userid;
-	if (current_lower_inode == ((struct inode_data *)candidate_data)->lower_inode &&
-			current_userid == ((struct inode_data *)candidate_data)->id)
+	if (current_lower_inode == (struct inode *)candidate_lower_inode)
 		return 1; /* found a match */
 	else
 		return 0; /* no match */
@@ -86,15 +70,16 @@ static int sdcardfs_inode_set(struct inode *inode, void *lower_inode)
 	return 0;
 }
 
-struct inode *sdcardfs_iget(struct super_block *sb, struct inode *lower_inode)
+static struct inode *sdcardfs_iget(struct super_block *sb,
+				 struct inode *lower_inode)
 {
 	struct sdcardfs_inode_info *info;
-	struct inode_data data;
 	struct inode *inode; /* the new inode to return */
 	int err;
 
-	data.id = id;
-	data.lower_inode = lower_inode;
+	/* in order for FAT emulation */
+	//struct sdcardfs_sb_info *sb_info = sb->s_fs_info;
+
 	inode = iget5_locked(sb, /* our superblock */
 			     /*
 			      * hashval: we use inode number, but we can
@@ -104,7 +89,7 @@ struct inode *sdcardfs_iget(struct super_block *sb, struct inode *lower_inode)
 			     lower_inode->i_ino, /* hashval */
 			     sdcardfs_inode_test,	/* inode comparison function */
 			     sdcardfs_inode_set, /* inode init function */
-			     &data); /* data passed to test+set fxns */
+			     lower_inode); /* data passed to test+set fxns */
 	if (!inode) {
 		err = -EACCES;
 		iput(lower_inode);
@@ -113,6 +98,8 @@ struct inode *sdcardfs_iget(struct super_block *sb, struct inode *lower_inode)
 	/* if found a cached inode, then just return it */
 	if (!(inode->i_state & I_NEW))
 		return inode;
+
+	//printk(KERN_INFO "sdcardfs: %s(%d)-> i_mode=%o \n", __FUNCTION__, __LINE__, inode->i_mode);
 
 	/* initialize new inode */
 	info = SDCARDFS_I(inode);
@@ -125,6 +112,8 @@ struct inode *sdcardfs_iget(struct super_block *sb, struct inode *lower_inode)
 	sdcardfs_set_lower_inode(inode, lower_inode);
 
 	inode->i_version++;
+
+	//printk(KERN_INFO "sdcardfs: %s(%d)->lower_inode, i_mode=%o \n", __FUNCTION__, __LINE__, lower_inode->i_mode);
 
 	/* use different set of inode ops for symlinks & directories */
 	if (S_ISDIR(lower_inode->i_mode))
@@ -151,13 +140,18 @@ struct inode *sdcardfs_iget(struct super_block *sb, struct inode *lower_inode)
 
 	/* properly initialize special inodes */
 	if (S_ISBLK(lower_inode->i_mode) || S_ISCHR(lower_inode->i_mode) ||
-	    S_ISFIFO(lower_inode->i_mode) || S_ISSOCK(lower_inode->i_mode))
+	    S_ISFIFO(lower_inode->i_mode) || S_ISSOCK(lower_inode->i_mode)) {
 		init_special_inode(inode, lower_inode->i_mode,
 				   lower_inode->i_rdev);
+		//printk(KERN_INFO "sdcardfs: %s(%d)-> i_mode=%o \n", __FUNCTION__, __LINE__, inode->i_mode);
+
+    }
 
 	/* all well, copy inode attributes */
-	sdcardfs_copy_and_fix_attrs(inode, lower_inode);
+	fsstack_copy_attr_all(inode, lower_inode);
 	fsstack_copy_inode_size(inode, lower_inode);
+
+	fix_fat_permission(inode);
 
 	unlock_new_inode(inode);
 	return inode;
@@ -172,7 +166,7 @@ struct inode *sdcardfs_iget(struct super_block *sb, struct inode *lower_inode)
  * @lower_path: the lower path (caller does path_get/put)
  */
 int sdcardfs_interpose(struct dentry *dentry, struct super_block *sb,
-		     struct path *lower_path, userid_t id)
+		     struct path *lower_path)
 {
 	int err = 0;
 	struct inode *inode;
@@ -194,14 +188,14 @@ int sdcardfs_interpose(struct dentry *dentry, struct super_block *sb,
 	 */
 
 	/* inherit lower inode number for sdcardfs's inode */
-	inode = sdcardfs_iget(sb, lower_inode, id);
+	inode = sdcardfs_iget(sb, lower_inode);
 	if (IS_ERR(inode)) {
 		err = PTR_ERR(inode);
 		goto out;
 	}
 
 	d_add(dentry, inode);
-	update_derived_permission_lock(dentry);
+
 out:
 	return err;
 }
@@ -213,7 +207,7 @@ out:
  * Fills in lower_parent_path with <dentry,mnt> on success.
  */
 static struct dentry *__sdcardfs_lookup(struct dentry *dentry,
-		unsigned int flags, struct path *lower_parent_path)
+		struct nameidata *nd, struct path *lower_parent_path)
 {
 	int err = 0;
 	struct vfsmount *lower_dir_mnt;
@@ -222,11 +216,9 @@ static struct dentry *__sdcardfs_lookup(struct dentry *dentry,
 	const char *name;
 	struct path lower_path;
 	struct qstr this;
-	struct sdcardfs_sb_info *sbi;
 
-	sbi = SDCARDFS_SB(dentry->d_sb);
 	/* must initialize dentry operations */
-	d_set_d_op(dentry, &sdcardfs_ci_dops);
+	d_set_d_op(dentry, &sdcardfs_dops);
 
 	if (IS_ROOT(dentry))
 		goto out;
@@ -238,36 +230,16 @@ static struct dentry *__sdcardfs_lookup(struct dentry *dentry,
 	lower_dir_mnt = lower_parent_path->mnt;
 
 	/* Use vfs_path_lookup to check if the dentry exists or not */
+#ifdef CONFIG_SDCARD_FS_CI_SEARCH
+	err = vfs_path_lookup(lower_dir_dentry, lower_dir_mnt, name,
+			LOOKUP_CASE_INSENSITIVE, &lower_path);
+#else
 	err = vfs_path_lookup(lower_dir_dentry, lower_dir_mnt, name, 0,
-				&lower_path);
+			&lower_path);
+#endif
 
 	/* no error: handle positive dentries */
 	if (!err) {
-		/* check if the dentry is an obb dentry
-		 * if true, the lower_inode must be replaced with
-		 * the inode of the graft path */
-
-		if(need_graft_path(dentry)) {
-
-			/* setup_obb_dentry()
- 			 * The lower_path will be stored to the dentry's orig_path
-			 * and the base obbpath will be copyed to the lower_path variable.
-			 * if an error returned, there's no change in the lower_path
-			 * 		returns: -ERRNO if error (0: no error) */
-			err = setup_obb_dentry(dentry, &lower_path);
-
-			if(err) {
-				/* if the sbi->obbpath is not available, we can optionally
-				 * setup the lower_path with its orig_path.
-				 * but, the current implementation just returns an error
-				 * because the sdcard daemon also regards this case as
-				 * a lookup fail. */
-				printk(KERN_INFO "sdcardfs: base obbpath is not available\n");
-				sdcardfs_put_reset_orig_path(dentry);
-				goto out;
-			}
-		}
-
 		sdcardfs_set_lower_path(dentry, &lower_path);
 		err = sdcardfs_interpose(dentry, dentry->d_sb, &lower_path);
 		if (err) /* path_put underlying path on error */
@@ -307,41 +279,42 @@ setup_lower:
 	 * the VFS will continue the process of making this negative dentry
 	 * into a positive one.
 	 */
-	if (flags & (LOOKUP_CREATE|LOOKUP_RENAME_TARGET))
+	if (nd) {
+		if (nd->flags & (LOOKUP_CREATE|LOOKUP_RENAME_TARGET))
+			err = 0;
+	} else
 		err = 0;
 
 out:
 	return ERR_PTR(err);
 }
 
-/*
+/* 
  * On success:
- * 	fills dentry object appropriate values and returns NULL.
+ * 	fills dentry object appropriate values and returns NULL. 
  * On fail (== error)
  * 	returns error ptr
  *
  * @dir : Parent inode. It is locked (dir->i_mutex)
  * @dentry : Target dentry to lookup. we should set each of fields.
  *	     (dentry->d_name is initialized already)
- * @nd : nameidata of parent inode
+ * @nd : nameidata of parent inode 
  */
 struct dentry *sdcardfs_lookup(struct inode *dir, struct dentry *dentry,
-			     unsigned int flags)
+			     struct nameidata *nd)
 {
-	struct dentry *ret = NULL, *parent;
+	struct dentry *ret, *parent;
 	struct path lower_parent_path;
 	int err = 0;
-	const struct cred *saved_cred = NULL;
+
+	if (!check_caller_access_to_name(dentry, R_OK, false)) {
+			return -EACCES;
+	}
+
+
+	OVERRIDE_CRED_PTR(SDCARDFS_SB(dir->i_sb));
 
 	parent = dget_parent(dentry);
-
-	if(!check_caller_access_to_name(parent->d_inode, dentry->d_name.name)) {
-		ret = ERR_PTR(-EACCES);
-		goto out_err;
-        }
-
-	/* save current_cred and override it */
-	OVERRIDE_CRED_PTR(SDCARDFS_SB(dir->i_sb), saved_cred);
 
 	sdcardfs_get_lower_path(parent, &lower_parent_path);
 
@@ -351,31 +324,23 @@ struct dentry *sdcardfs_lookup(struct inode *dir, struct dentry *dentry,
 		ret = ERR_PTR(err);
 		goto out;
 	}
+	
 
-	ret = __sdcardfs_lookup(dentry, flags, &lower_parent_path);
+	ret = __sdcardfs_lookup(dentry, nd, &lower_parent_path);
 	if (IS_ERR(ret))
-	{
 		goto out;
-	}
-	if (ret)
+	if (ret) 
 		dentry = ret;
-	if (dentry->d_inode) {
+	if (dentry->d_inode)
 		fsstack_copy_attr_times(dentry->d_inode,
 					sdcardfs_lower_inode(dentry->d_inode));
-		/* get drived permission */
-		mutex_lock(&dentry->d_inode->i_mutex);
-		get_derived_permission(parent, dentry);
-		fix_derived_permission(dentry->d_inode);
-		mutex_unlock(&dentry->d_inode->i_mutex);
-	}
 	/* update parent directory's atime */
 	fsstack_copy_attr_atime(parent->d_inode,
 				sdcardfs_lower_inode(parent->d_inode));
 
 out:
 	sdcardfs_put_lower_path(parent, &lower_parent_path);
-	REVERT_CRED(saved_cred);
-out_err:
 	dput(parent);
+	REVERT_CRED();
 	return ret;
 }
