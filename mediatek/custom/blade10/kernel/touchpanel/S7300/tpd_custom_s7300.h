@@ -15,8 +15,17 @@
 //#define TPD_CALIBRATION_MATRIX  {-1980,0,1980*993,0,1805,0,0,0};
 //#define TPD_CALIBRATION_MATRIX_NORMAL   {-2618,0,4190208,0,-958,2453504,0,0};
 //#define TPD_CALIBRATION_MATRIX_NORMAL   {-3274,0,5238784,0,-1278,3272704,0,0};
-#define TPD_CALIBRATION_MATRIX_NORMAL   {1279,0,0,0,1278,0,0,0};
-#define TPD_CALIBRATION_MATRIX_FACTORY  {1279,0,0,0,1278,0,0,0};
+/* Taken verbatim from the shipping kernel.  tpd_local_init() copies one of
+ * two static arrays; disassembling it (tpd_local_init @ 0xc046a4d4 in the
+ * decompressed 3.4.67 Image) gives
+ *   factory @0xc0716700: {0, -2618, 3272704, 2349, 0, 0, 0, 0}
+ *   normal  @0xc0716720: {2382, 0, 0, 0, 2618, 0, 0, 0}
+ * and the code compares boot_mode against 4 (FACTORY_BOOT) before
+ * choosing, so recovery uses the second one.  Pure scale, no offset:
+ * X 2382/4096 = 0.582 over a raw range of ~2200, Y 2618/4096 = 0.639
+ * over ~1252 -- which matches the raw extents measured on the device. */
+#define TPD_CALIBRATION_MATRIX_NORMAL   {2382,0,0,0,2618,0,0,0};
+#define TPD_CALIBRATION_MATRIX_FACTORY  {0,-2618,3272704,2349,0,0,0,0};
 
 
 #define TPD_HAVE_CALIBRATION
