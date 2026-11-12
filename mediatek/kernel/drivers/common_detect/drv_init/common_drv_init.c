@@ -25,10 +25,15 @@ int static do_combo_common_drv_init(int chip_id)
 	WMT_DETECT_INFO_FUNC("COMBO COMMON driver init, i_ret:%d\n", i_ret);
 	i_ret += i_ret_tmp;
 
-	/*STP-UART driver init*/
+	/*STP-UART driver init
+	 * B8000: MT6628 只用 SDIO，串口 STP 在 8.1 内核上 tty_register_ldisc(N_MTKSTP)
+	 * 返回 -EBUSY（ldisc 号冲突）。这个失败不能计入 i_ret，否则上层会 abort，
+	 * 后面 WLAN 初始化根本不会执行。 */
 	i_ret_tmp = mtk_wcn_stp_uart_drv_init();
-	WMT_DETECT_INFO_FUNC("STP-UART driver init, i_ret:%d\n", i_ret);
-	i_ret += i_ret_tmp;
+	WMT_DETECT_INFO_FUNC("STP-UART driver init, i_ret:%d (ignored)\n", i_ret_tmp);
+	if (i_ret_tmp) {
+		WMT_DETECT_INFO_FUNC("STP-UART unavailable, MT6628 uses SDIO only - continue\n");
+	}
 
 	/*STP-SDIO driver init*/
 	i_ret_tmp = mtk_wcn_stp_sdio_drv_init();

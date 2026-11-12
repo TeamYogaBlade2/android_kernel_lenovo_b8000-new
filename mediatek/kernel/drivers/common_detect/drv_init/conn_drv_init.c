@@ -25,9 +25,9 @@ int do_connectivity_driver_init(int chip_id)
 	i_ret += tmp_ret;
 	if (tmp_ret)
 	{
-		WMT_DETECT_ERR_FUNC("do common driver init failed, ret:%d\n", tmp_ret);
-		WMT_DETECT_ERR_FUNC("abort connectivity driver init, because common part is not ready\n");
-		return i_ret;
+		/* B8000: 常见部分可能只是某个可选子模块失败（例如 STP-UART），
+		 * 不能因此放弃 WLAN/BT 等其余模块的初始化。 */
+		WMT_DETECT_ERR_FUNC("do common driver init returned %d, continue anyway\n", tmp_ret);
 	}
 	
 	tmp_ret = do_bluetooth_drv_init(chip_id);
