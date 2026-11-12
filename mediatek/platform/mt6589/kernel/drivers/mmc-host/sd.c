@@ -7234,6 +7234,11 @@ static int msdc_drv_probe(struct platform_device *pdev)
 		mmc->caps |= MMC_CAP_NONREMOVABLE;
 	//else
 		//mmc->caps2 |= MMC_CAP2_DETECT_ON_ERR;
+	/* B8000: a removable slot whose card-detect pin is unusable (no working
+	 * EINT, unusable CDSTS) is handled by polling: get_cd() then reports
+	 * "may be present" and the core rescans once a second. */
+	if ((hw->flags & MSDC_REMOVABLE) && !(hw->flags & MSDC_CD_PIN_EN))
+		mmc->caps |= MMC_CAP_NEEDS_POLL;
 	mmc->caps |= MMC_CAP_ERASE; 
     /* MMC core transfer sizes tunable parameters */
     //mmc->max_hw_segs   = MAX_HW_SGMTS;
