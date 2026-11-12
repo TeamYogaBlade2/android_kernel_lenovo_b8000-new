@@ -1089,6 +1089,23 @@ static int mtkfb_pan_display_impl(struct fb_var_screeninfo *var, struct fb_info 
             return -1;
         }
         LCD_LayerSetFormat(FB_LAYER, eFormat);
+        /*
+         * B8000: LCD_LayerSetFormat() stores the value straight into
+         * cached_layer_config[FB_LAYER].fmt, whose type is
+         * enum OVL_INPUT_FORMAT.  The two enums happen to agree for the
+         * RGB-named members (which describe BGRA memory) but there is no
+         * LCD_LAYER_FORMAT_* that means "RGBA memory", so a 32bpp
+         * framebuffer declared with blue.offset != 0 (red.offset == 0, the
+         * ordering AOSP 8.1's SurfaceFlinger produces) would still be read
+         * as BGRA and reach the panel with red and blue swapped - measured
+         * by filling fb0 with R=255 and watching the glass paint blue.
+         * mtkfb_set_overlay_layer() already selects OVL_INPUT_FORMAT_PABGR8888
+         * for that case (it is what sets rgb_swap in ddp_ovl.c), but this
+         * frame-time path overwrites the choice on every flip, so make the
+         * same decision here: honour the var's channel order.
+         */
+        if (32 == var->bits_per_pixel && 0 != var->blue.offset)
+            cached_layer_config[FB_LAYER].fmt = OVL_INPUT_FORMAT_PABGR8888;
         LCD_LayerSetNextBuffIdx(FB_LAYER, -1);
         LCD_LayerSetPitch(FB_LAYER, src_pitch * layerpitch);
     }
