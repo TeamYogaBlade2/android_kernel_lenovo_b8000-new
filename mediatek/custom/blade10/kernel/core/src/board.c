@@ -81,6 +81,13 @@ void mt_power_off(void)
 {
 	printk("mt_power_off\n");
 
+	/* Mark KPOC before cutting power, so on the next power-on-with-charger
+	 * the bootloader (LK) enters KERNEL_POWER_OFF_CHARGING_BOOT instead of
+	 * a normal boot. This is what MTK's 4.2 userspace did via
+	 * "reboot kpoc" / shutdown; AOSP 8.1 never sets it.
+	 */
+	rtc_mark_kpoc();
+
 	/* pull PWRBB low */
 	rtc_bbpu_power_down();
 
@@ -439,6 +446,13 @@ EXPORT_SYMBOL(mt_wifi_power_off);
 /*=======================================================================*/
 #define MSDC_SDCARD_FLAG  (MSDC_SYS_SUSPEND | MSDC_CD_PIN_EN | MSDC_REMOVABLE | MSDC_HIGHSPEED )
 //Please enable/disable SD card MSDC_CD_PIN_EN for customer request
+// B8000 (blade10): the SD slot has an insert switch (MC1INSI) wired to the
+// MSDC1 controller, but its EINT line never fires on this unit and the
+// controller's own CDSTS latch does not follow the pin, so the pin cannot be
+// used to detect the card.  Keep the slot REMOVABLE but drop CD_PIN_EN: the
+// driver then reports "card may be present" and the MMC core polls the slot
+// once a second (MMC_CAP_NEEDS_POLL, set in sd.c for this case).
+#define MSDC_SDCARD_FLAG_NO_CD  (MSDC_SYS_SUSPEND | MSDC_REMOVABLE | MSDC_HIGHSPEED)
 #define MSDC_SDIO_FLAG    (MSDC_EXT_SDIO_IRQ | MSDC_HIGHSPEED)
 #define MSDC_EMMC_FLAG	  (MSDC_SYS_SUSPEND | MSDC_HIGHSPEED | MSDC_UHS1 |MSDC_DDR)
 
@@ -549,7 +563,7 @@ struct msdc_hw msdc1_hw = {
     .dat_drv_sd_18	= 3,
     .data_pins      = 4,
     .data_offset    = 0,
-    .flags          = MSDC_SDCARD_FLAG,
+    .flags          = MSDC_SDCARD_FLAG_NO_CD,   /* B8000: no usable CD pin, polled */
     	.dat0rddly		= 0,
 			.dat1rddly		= 0,
 			.dat2rddly		= 0,
