@@ -93,8 +93,16 @@ void mt_power_off(void)
 
     while (1) {
         printk("check charger\n");
-        if (pmic_chrdet_status() == KAL_TRUE)
-            arch_reset(0, "power_off_with_charger");
+        if (pmic_chrdet_status() == KAL_TRUE) {
+            /* Charger still feeds VBUS, so PWRBB cannot cut the SoC.
+             * Reset into the bootloader instead, but use the "kpoc"
+             * command: arch_reset() re-marks RTC PDN1_KPOC and calls
+             * wd_sw_reset(reboot=0).  Using an unknown command here
+             * (e.g. "power_off_with_charger") falls into the generic
+             * reboot branch (reboot=1), and LK then does a normal
+             * Android boot instead of the charger UI. */
+            arch_reset(0, "kpoc");
+        }
     }
 }
 
