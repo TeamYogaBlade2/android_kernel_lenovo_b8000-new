@@ -431,7 +431,19 @@ static int b8k_pcm_trigger(struct snd_pcm_substream *substream, int cmd)
 		spin_lock_irqsave(&a->lock, flags);
 		a->running = false;
 		spin_unlock_irqrestore(&a->lock, flags);
-		hrtimer_cancel(&a->timer);
+		/*
+		 * Do NOT hrtimer_cancel() here.  trigger() runs with the PCM
+		 * stream spinlock held, and the timer callback calls
+		 * snd_pcm_period_elapsed(), which takes that same lock.
+		 * hrtimer_cancel() would wait for the callback while the
+		 * callback spins on the lock we hold -> hard deadlock with
+		 * IRQs off, and the MTK watchdog resets the board (seen as
+		 * a "Qwdt" reboot when quickly previewing ringtones).
+		 *
+		 * The callback notices running == false and returns
+		 * HRTIMER_NORESTART, so the timer stops by itself;
+		 * hw_free()/close() cancel it for real in process context.
+		 */
 		afe_update(a, AFE_DAC_CON0, 0, BIT(0) | BIT(1));
 		break;
 	default:
