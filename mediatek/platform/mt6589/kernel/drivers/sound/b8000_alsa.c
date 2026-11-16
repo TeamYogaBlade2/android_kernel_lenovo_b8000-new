@@ -113,6 +113,7 @@
 #define AUDLSBUF_CON0		0x072e
 #define ZCD_CON0		0x0738
 #define ZCD_CON2		0x073c
+#define ZCD_CON5		0x0742
 #define NCP_CLKDIV_CON0		0x0744
 #define NCP_CLKDIV_CON1		0x0746
 #define AUDPREAMPGAIN_CON0	0x0736
@@ -404,6 +405,17 @@ static int b8k_dac_on(struct b8k_audio *a)
 	ana_update(a, AUDBUF_CFG0, hp_mux & HP_MUX_MASK, HP_MUX_MASK);
 	ana_update(a, AFUNC_AUD_CON2, 0x0000, 0x0080);
 
+	{
+		u32 z2 = 0, z5 = 0;
+
+		pwrap_read(ZCD_CON2, &z2);
+		pwrap_read(ZCD_CON5, &z5);
+		dev_info(a->dev,
+			 "b8k: I2S_CON1=0x%x DAC_CON1=0x%x ZCD_CON2=0x%x ZCD_CON5=0x%x\n",
+			 readl(a->afe + AFE_I2S_CON1),
+			 readl(a->afe + AFE_DAC_CON1), z2, z5);
+	}
+
 	if (a->amp_enabled)
 		b8k_speaker_enable(a, true);
 	return 0;
@@ -532,9 +544,13 @@ static int b8k_hw_setup_playback(struct b8k_audio *a,
 	if (a->playback.hw_on)
 		return 0;
 
-	/* 48 kHz, DL1 base/end, DL1 L/R -> DAC L/R. */
+	/* 44.1 kHz, DL1 base/end, DL1 L/R -> DAC L/R. */
 	afe_update(a, AFE_DAC_CON1, 9, 0xf);	/* DL1 44.1 kHz */
-	afe_update(a, AFE_I2S_CON1, (10 << 8) | 1, 0xf01);
+	/* Stock AudioMTKStreamOut::SetI2SOutDACAttribute() ->
+	 * SetI2SDacOut(): value = (I2S_44K<<8) | (I2S_FMT=1 <<3) | EN.
+	 * The format bit matters: leaving it at the reset value (EIAJ)
+	 * shifts the PMIC DAC word by one bit clock (~6 dB). */
+	afe_update(a, AFE_I2S_CON1, (9 << 8) | 0x09, 0xf0f);
 	writel(lower_32_bits(rt->dma_addr), a->afe + AFE_DL1_BASE);
 	writel(lower_32_bits(rt->dma_addr + rt->dma_bytes - 1),
 	       a->afe + AFE_DL1_END);
