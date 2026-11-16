@@ -61,10 +61,12 @@
 #define AUDIO_AFE_TOP_CON0	0x0000
 #define AFE_DAC_CON0		0x0010
 #define AFE_DAC_CON1		0x0014
+#define AFE_CONN0		0x0020
 #define AFE_CONN1		0x0024
 #define AFE_CONN2		0x0028
 #define AFE_CONN3		0x002c
 #define AFE_I2S_CON1		0x0034
+#define AFE_I2S_CON2		0x0038
 #define AFE_DL1_BASE		0x0040
 #define AFE_DL1_CUR		0x0044
 #define AFE_DL1_END		0x0048
@@ -88,7 +90,7 @@
 #define AFE_DL_SDM_CON1		0x400c
 #define AFE_UL_SRC_CON0_H	0x400e
 #define AFE_UL_SRC_CON0_L	0x4010
-#define ANA_AFE_I2S_CON1	0x401e
+#define AFE_DL_I2S_CON		0x4012	/* stock playback writes 0x00e1 here */
 #define AFE_I2S_FIFO_UL_CFG0	0x4020
 #define AFE_I2S_FIFO_DL_CFG0	0x4022
 #define ANA_AFE_TOP_CON0	0x4024
@@ -118,7 +120,8 @@
 /* SN2145B amplifier enable: GPIO_SPEAKER_EN_PIN in cust_gpio_usage.h. */
 #define SPEAKER_EN_GPIO		73
 #define BUFFER_BYTES		16384
-#define RATE_HZ			48000
+#define PLAY_RATE_HZ		44100	/* stock primary output */
+#define CAP_RATE_HZ		48000	/* stock ADC/UL */
 
 /* Capture source (mixer control) */
 #define CAPSRC_BUILTIN		0	/* ADC1 / MIC1 */
@@ -163,9 +166,9 @@ static const struct snd_pcm_hardware b8k_playback_hw = {
 	.info = SNDRV_PCM_INFO_INTERLEAVED | SNDRV_PCM_INFO_MMAP |
 		SNDRV_PCM_INFO_MMAP_VALID | SNDRV_PCM_INFO_BLOCK_TRANSFER,
 	.formats = SNDRV_PCM_FMTBIT_S16_LE,
-	.rates = SNDRV_PCM_RATE_48000,
-	.rate_min = RATE_HZ,
-	.rate_max = RATE_HZ,
+	.rates = SNDRV_PCM_RATE_44100,
+	.rate_min = PLAY_RATE_HZ,
+	.rate_max = PLAY_RATE_HZ,
 	.channels_min = 2,
 	.channels_max = 2,
 	.buffer_bytes_max = BUFFER_BYTES,
@@ -180,8 +183,8 @@ static const struct snd_pcm_hardware b8k_capture_hw = {
 		SNDRV_PCM_INFO_MMAP_VALID | SNDRV_PCM_INFO_BLOCK_TRANSFER,
 	.formats = SNDRV_PCM_FMTBIT_S16_LE,
 	.rates = SNDRV_PCM_RATE_48000,
-	.rate_min = RATE_HZ,
-	.rate_max = RATE_HZ,
+	.rate_min = CAP_RATE_HZ,
+	.rate_max = CAP_RATE_HZ,
 	.channels_min = 1,
 	.channels_max = 2,
 	.buffer_bytes_max = BUFFER_BYTES,
@@ -240,6 +243,41 @@ static const u16 hp_gain_table[] = {
 	0x0f9f, 0x0e0e, 0x0d0d, 0x0c0c, 0x0909, 0x0606, 0x0303, 0x0000,
 };
 
+/*
+ * Fixed analog PA gain, exactly what stock 4.2 uses when the NVRAM
+ * Audio_ver1_Vol_custom record is absent (DataReset default):
+ *
+ *   audio_ver1_volume_custom_default.h
+ *     headsetaudiovolume = 148
+ *       -> MampAudioBufferVolume() = (160 - 148) / 4 = 3
+ *       -> SetHeadPhoneGain(3) -> ZCD_CON2 = 0x0303  (+5 dB)
+ *
+ *     speakeraudiovolume = 120, and this board is USING_EXTAMP_HP
+ *       -> MampAudioBufferVolume() = (160 - 120) / 4 = 10
+ *       -> ApplyExtAmpHeadPhoneGain(10) -> ZCD_CON2 = 0x0a0a (-2 dB)
+ *
+ * The speaker goes through the external SN2145B fed by the HP buffers,
+ * so both paths share ZCD_CON2 but use different stock gains.
+ * Media volume itself is applied by AudioFlinger in software.
+ */
+/* Stock 4.4 libaudiocustparam.so audio_custom_default:
+ *   headsetaudiovolume = 132 -> (160-132)/4 = 7 -> ZCD_CON2 0x0707 (+1 dB)
+ *   speakeraudiovolume = 136 -> (160-136)/4 = 6 -> ZCD_CON2 0x0606 (+2 dB)
+ * Step 7 is the stock max; lower steps only add attenuation. */
+static const u16 hp_gain_steps[8] = {
+	0x0e0e, 0x0d0d, 0x0c0c, 0x0b0b, 0x0a0a, 0x0909, 0x0808, 0x0707,
+};
+static const u16 spk_gain_steps[8] = {
+	0x0d0d, 0x0c0c, 0x0b0b, 0x0a0a, 0x0909, 0x0808, 0x0707, 0x0606,
+};
+
+static void b8k_set_path_gain(struct b8k_audio *a)
+{
+	unsigned int v = clamp_val(a->volume, 0, 7);
+	ana_write(a, ZCD_CON2,
+		  a->amp_enabled ? spk_gain_steps[v] : hp_gain_steps[v]);
+}
+
 /* PGA gain register value: index 3 = 0x33 = 18 dB (stock default). */
 static inline unsigned int b8k_capture_gain(unsigned int idx)
 {
@@ -275,6 +313,18 @@ static void b8k_common_on(struct b8k_audio *a)
 
 	/* Vendor clock manager clears bit 2 (AFE gate); bit 14 stays set. */
 	afe_update(a, AUDIO_AFE_TOP_CON0, BIT(14), BIT(14) | BIT(2));
+
+	/* Stock AudioInterConnection() resets every interconnection and
+	 * the memory-interface enable bits at HAL start.  LK may leave
+	 * stale connections behind, and a second DAC source summed on top
+	 * of DL1 is exactly what makes a near-full-scale signal distort.
+	 */
+	afe_update(a, AFE_DAC_CON0, 0, 0xffffffff);
+	afe_update(a, AFE_CONN0, 0, 0xffffffff);
+	afe_update(a, AFE_CONN1, 0, 0xffffffff);
+	afe_update(a, AFE_CONN2, 0, 0xffffffff);
+	afe_update(a, AFE_CONN3, 0, 0xffffffff);
+	afe_update(a, AFE_CONN_24BIT, 0, 0xffffffff);
 	a->common_on = true;
 }
 
@@ -318,11 +368,11 @@ static int b8k_dac_on(struct b8k_audio *a)
 	ana_write(a, AFUNC_AUD_CON2, 0x0003);
 	ana_write(a, AFUNC_AUD_CON2, 0x000b);
 	ana_write(a, AFE_DL_SDM_CON1, 0x001e);
-	ana_write(a, AFE_DL_SRC2_CON0_H, 0x8300);
+	ana_write(a, AFE_DL_SRC2_CON0_H, 0x7300);	/* 44.1 kHz */
 	ana_write(a, AFE_UL_DL_CON0, 0x007f);
 	ana_write(a, AFE_DL_SRC2_CON0_L, 0x1801);
 	ana_write(a, AFE_DL_SRC2_CON1_H, 0x0000);
-	ana_write(a, ANA_AFE_I2S_CON1, 0x00e1);
+	ana_write(a, AFE_DL_I2S_CON, 0x00e1);
 	ana_write(a, ANA_AFE_TOP_CON0, 0x0000);
 	ana_write(a, AFE_I2S_FIFO_DL_CFG0, 0x004f);
 
@@ -346,7 +396,7 @@ static int b8k_dac_on(struct b8k_audio *a)
 	msleep(1);
 	ana_write(a, AUDBUF_CFG1, 0x0100);
 	ana_write(a, AUDBUF_CFG2, 0x0082);
-	ana_write(a, ZCD_CON2, hp_gain_table[a->volume]);
+	b8k_set_path_gain(a);
 	ana_write(a, AUDCLKGEN_CFG0, 0x0001);
 	ana_write(a, AUDDAC_CON0, 0x000f);
 	msleep(1);
@@ -483,7 +533,7 @@ static int b8k_hw_setup_playback(struct b8k_audio *a,
 		return 0;
 
 	/* 48 kHz, DL1 base/end, DL1 L/R -> DAC L/R. */
-	afe_update(a, AFE_DAC_CON1, 10, 0xf);
+	afe_update(a, AFE_DAC_CON1, 9, 0xf);	/* DL1 44.1 kHz */
 	afe_update(a, AFE_I2S_CON1, (10 << 8) | 1, 0xf01);
 	writel(lower_32_bits(rt->dma_addr), a->afe + AFE_DL1_BASE);
 	writel(lower_32_bits(rt->dma_addr + rt->dma_bytes - 1),
@@ -534,6 +584,11 @@ static int b8k_hw_setup_capture(struct b8k_audio *a,
 	writel(lower_32_bits(rt->dma_addr), a->afe + AFE_VUL_BASE);
 	writel(lower_32_bits(rt->dma_addr + rt->dma_bytes - 1),
 	       a->afe + AFE_VUL_END);
+	/* AFE I2S ADC (AFE_I2S_CON2): 16-bit, I2S format, 48 kHz, enable.
+	 * The stock HAL does SetI2SAdcIn() + SetI2SAdcEnable(true) before
+	 * starting capture; without it the PMIC ADC data never reaches the
+	 * AFE and the VUL DMA only ever sees zeros. */
+	afe_update(a, AFE_I2S_CON2, 0x08000a09, 0xffffffff);
 	afe_update(a, AFE_CONN3, BIT(0) | BIT(3), BIT(0) | BIT(3));
 
 	a->capture.hw_on = true;
@@ -546,6 +601,7 @@ static void b8k_hw_teardown_capture(struct b8k_audio *a)
 		return;
 
 	afe_update(a, AFE_CONN3, 0, BIT(0) | BIT(3));
+	afe_update(a, AFE_I2S_CON2, 0, 0x1);
 	b8k_adc_digital_off(a);
 	b8k_adc_analog_off(a);
 	a->capture.hw_on = false;
@@ -781,8 +837,11 @@ static int b8k_volume_put(struct snd_kcontrol *kcontrol,
 	int changed = v != a->volume;
 
 	a->volume = v;
+	/* 0..7 selects an analog PA gain step (see hp_gain_steps /
+	 * spk_gain_steps); AudioFlinger still applies the fine media
+	 * volume in software. */
 	if (a->playback.hw_on)
-		ana_write(a, ZCD_CON2, hp_gain_table[v]);
+		b8k_set_path_gain(a);
 	return changed;
 }
 
@@ -830,6 +889,7 @@ static int b8k_amp_put(struct snd_kcontrol *kcontrol,
 			b8k_speaker_enable(a, true);
 		else
 			b8k_speaker_enable(a, false);
+		b8k_set_path_gain(a);
 	}
 	return changed;
 }
