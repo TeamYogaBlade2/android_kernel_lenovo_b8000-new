@@ -20,6 +20,14 @@ int do_connectivity_driver_init(int chip_id)
 {
 	int i_ret = 0;
 	int tmp_ret = 0;
+	int defer_wlan = 0;
+
+	/* B8000: bit31 = 只做 common/BT/GPS/FM，wlan 由
+	 * COMBO_IOCTL_DO_WLAN_INIT 在 BT patch 之后单独初始化。 */
+	if ((unsigned int)chip_id & 0x80000000u) {
+		defer_wlan = 1;
+		chip_id &= 0x7fffffff;
+	}
 
 	tmp_ret = do_common_drv_init(chip_id);
 	i_ret += tmp_ret;
@@ -52,11 +60,15 @@ int do_connectivity_driver_init(int chip_id)
 		WMT_DETECT_ERR_FUNC("do fm module init failed, ret:%d\n", tmp_ret);
 	}
 
-	tmp_ret = do_wlan_drv_init(chip_id);
-	i_ret += tmp_ret;
-	if (tmp_ret)
-	{
-		WMT_DETECT_ERR_FUNC("do wlan module init failed, ret:%d\n", tmp_ret);
+	if (!defer_wlan) {
+		tmp_ret = do_wlan_drv_init(chip_id);
+		i_ret += tmp_ret;
+		if (tmp_ret)
+		{
+			WMT_DETECT_ERR_FUNC("do wlan module init failed, ret:%d\n", tmp_ret);
+		}
+	} else {
+		WMT_DETECT_INFO_FUNC("wlan init deferred (bit31)\n");
 	}
 	
 	return i_ret;

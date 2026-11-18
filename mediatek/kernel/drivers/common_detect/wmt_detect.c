@@ -12,6 +12,7 @@
 
 #if MTK_WCN_REMOVE_KO
 #include "conn_drv_init.h"
+#include "wlan_drv_init.h"
 #endif
 
 
@@ -137,6 +138,14 @@ static long wmt_detect_unlocked_ioctl(struct file *filp, unsigned int cmd, unsig
 			#if (MTK_WCN_REMOVE_KO)
 			/*deinit SDIO-DETECT module*/
 				retval = do_connectivity_driver_init(arg);
+			#else
+				WMT_DETECT_INFO_FUNC("no MTK_WCN_REMOVE_KO defined\n");
+			#endif
+			break;
+
+		case COMBO_IOCTL_DO_WLAN_INIT:
+			#if (MTK_WCN_REMOVE_KO)
+				retval = do_wlan_drv_init((int)arg);
 			#else
 				WMT_DETECT_INFO_FUNC("no MTK_WCN_REMOVE_KO defined\n");
 			#endif

@@ -55,6 +55,9 @@ extern unsigned int gWmtDetectDbgLvl;
 #define COMBO_IOCTL_EXT_CHIP_PWR_ON   _IOR(WMT_IOC_MAGIC, 6, int)
 #define COMBO_IOCTL_EXT_CHIP_PWR_OFF  _IOR(WMT_IOC_MAGIC, 7, int)
 #define COMBO_IOCTL_DO_SDIO_AUDOK     _IOR(WMT_IOC_MAGIC, 8, int)
+/* B8000: 单独初始化 WLAN（SDIO + wlan driver）。用于把 wlan probe 推迟到
+ * BT patch 下载之后，避免已枚举的 SDIO 被 BT patch 的整芯片复位打死。 */
+#define COMBO_IOCTL_DO_WLAN_INIT      _IOR(WMT_IOC_MAGIC, 9, int)
 
 
 
