@@ -51,7 +51,10 @@
 #define ID_LIGHT						(ID_BASE+SENSOR_TYPE_LIGHT-1)
 #define ID_PRESSURE						(ID_BASE+SENSOR_TYPE_PRESSURE-1)
 #define ID_TEMPRERATURE					(ID_BASE+SENSOR_TYPE_TEMPERATURE-1)
-#define ID_SENSOR_MAX_HANDLE			(ID_BASE+10)
+/* B8000: the MTK 4.4.2 sensor HAL's hwm_trans_data has 15 entries
+ * (sizeof == 728); match it so HWM_IO_GET_SENSORS_DATA's ioctl number
+ * is identical and the legacy HAL can read the sensor data. */
+#define ID_SENSOR_MAX_HANDLE			(ID_BASE+14)
 #define ID_NONE							(ID_BASE+16)
 
 #define MAX_ANDROID_SENSOR_NUM	(ID_SENSOR_MAX_HANDLE +1)
