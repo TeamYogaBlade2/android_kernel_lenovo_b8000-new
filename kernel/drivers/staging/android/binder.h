@@ -91,6 +91,9 @@ struct binder_version {
 #define	BINDER_SET_CONTEXT_MGR		_IOW('b', 7, int)
 #define	BINDER_THREAD_EXIT		_IOW('b', 8, int)
 #define BINDER_VERSION			_IOWR('b', 9, struct binder_version)
+/* B8000: Android 8 的 libhwbinder 会用这个（_IOW('b', 13, struct flat_binder_object)）。
+ * 3.4 驱动没有实现，导致 hwservicemanager 直接失败。 */
+#define BINDER_SET_CONTEXT_MGR_EXT	_IOW('b', 13, struct flat_binder_object)
 
 /*
  * NOTE: Two special error codes you should check for when calling

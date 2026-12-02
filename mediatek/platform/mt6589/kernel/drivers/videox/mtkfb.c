@@ -1089,6 +1089,23 @@ static int mtkfb_pan_display_impl(struct fb_var_screeninfo *var, struct fb_info 
             return -1;
         }
         LCD_LayerSetFormat(FB_LAYER, eFormat);
+        /*
+         * B8000: LCD_LayerSetFormat() stores the value straight into
+         * cached_layer_config[FB_LAYER].fmt, whose type is
+         * enum OVL_INPUT_FORMAT.  The two enums happen to agree for the
+         * RGB-named members (which describe BGRA memory) but there is no
+         * LCD_LAYER_FORMAT_* that means "RGBA memory", so a 32bpp
+         * framebuffer declared with blue.offset != 0 (red.offset == 0, the
+         * ordering AOSP 8.1's SurfaceFlinger produces) would still be read
+         * as BGRA and reach the panel with red and blue swapped - measured
+         * by filling fb0 with R=255 and watching the glass paint blue.
+         * mtkfb_set_overlay_layer() already selects OVL_INPUT_FORMAT_PABGR8888
+         * for that case (it is what sets rgb_swap in ddp_ovl.c), but this
+         * frame-time path overwrites the choice on every flip, so make the
+         * same decision here: honour the var's channel order.
+         */
+        if (32 == var->bits_per_pixel && 0 != var->blue.offset)
+            cached_layer_config[FB_LAYER].fmt = OVL_INPUT_FORMAT_PABGR8888;
         LCD_LayerSetNextBuffIdx(FB_LAYER, -1);
         LCD_LayerSetPitch(FB_LAYER, src_pitch * layerpitch);
     }
@@ -3267,6 +3284,57 @@ unsigned int mtkfb_fm_auto_test()
 /* Callback table for the frame buffer framework. Some of these pointers
  * will be changed according to the current setting of fb_info->accel_flags.
  */
+/* The AOSP charger UI (and minui/recovery) turns the screen off with
+ * FBIOBLANK.  MTK's fb_ops has no fb_blank, so fb_blank() returns -EINVAL,
+ * the charger animation finishes and then the panel + backlight stay on
+ * forever.  Mirror mtkfb_early_suspend()/mtkfb_late_resume() here (without
+ * the clock gating) so the standard blank path works. */
+static int mtkfb_blank(int blank, struct fb_info *info)
+{
+    NOT_REFERENCED(info);
+
+    if (blank == FB_BLANK_UNBLANK) {
+        if (!is_early_suspended)
+            return 0;
+        printk("[FB] fb_blank unblank\n");
+        if (down_interruptible(&sem_early_suspend))
+            return -ERESTARTSYS;
+        DISP_CHECK_RET(DISP_PauseVsync(FALSE));
+        DISP_CHECK_RET(DISP_PowerEnable(TRUE));
+        DISP_CHECK_RET(DISP_PanelEnable(TRUE));
+        is_early_suspended = FALSE;
+        up(&sem_early_suspend);
+        /* Charger mode never goes through the LED class, so BL_level is
+         * still 0 there; use a readable default instead of a black screen. */
+        mt65xx_leds_brightness_set(MT65XX_LED_TYPE_LCD,
+                                   BL_level ? BL_level : 128);
+    } else {
+        if (is_early_suspended)
+            return 0;
+        printk("[FB] fb_blank blank %d\n", blank);
+        mt65xx_leds_brightness_set(MT65XX_LED_TYPE_LCD, LED_OFF);
+        /* let the backlight actually go dark before the panel loses sync,
+         * otherwise the panel flashes white for one frame */
+        if (!lcd_fps)
+            msleep(30);
+        else
+            msleep(2 * 100000 / lcd_fps);
+        if (down_interruptible(&sem_early_suspend))
+            return -ERESTARTSYS;
+        is_early_suspended = TRUE;
+        DISP_PrepareSuspend();
+        if (wait_event_interruptible_timeout(disp_done_wq, !disp_running,
+                                             HZ / 10) == 0)
+            printk("[FB] fb_blank: wait disp finished timeout\n");
+        DISP_CHECK_RET(DISP_PanelEnable(FALSE));
+        DISP_CHECK_RET(DISP_PowerEnable(FALSE));
+        DISP_CHECK_RET(DISP_PauseVsync(TRUE));
+        up(&sem_early_suspend);
+    }
+
+    return 0;
+}
+
 static struct fb_ops mtkfb_ops = {
     .owner          = THIS_MODULE,
     .fb_open        = mtkfb_open,
@@ -3277,6 +3345,7 @@ static struct fb_ops mtkfb_ops = {
     .fb_copyarea    = cfb_copyarea,
     .fb_imageblit   = cfb_imageblit,
     .fb_cursor      = mtkfb_soft_cursor,
+    .fb_blank       = mtkfb_blank,
     .fb_check_var   = mtkfb_check_var,
     .fb_set_par     = mtkfb_set_par,
     .fb_ioctl       = mtkfb_ioctl,

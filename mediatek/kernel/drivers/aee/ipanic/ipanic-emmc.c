@@ -563,7 +563,10 @@ static struct ipanic_ops emmc_ipanic_ops = {
 int __init aee_emmc_ipanic_init(void)
 {
 	spin_lock_init(&ipanic_lock);
-	atomic_notifier_chain_register(&panic_notifier_list, &panic_blk);
+	/* B8000: expdb 分区(0x4100000) 与 system(mmcblk0p5) 重叠，
+	 * panic 时写 expdb 会直接破坏 system 的超级块。
+	 * 不注册 panic notifier，保留其余 AEE 符号供其他驱动链接。 */
+	/* atomic_notifier_chain_register(&panic_notifier_list, &panic_blk); */
 	register_ipanic_ops(&emmc_ipanic_ops);
 	emmc_bounce = (u8 *) __get_free_page(GFP_KERNEL);
 	log_temp = (u8 *) __get_free_page(GFP_KERNEL);

@@ -1977,8 +1977,7 @@ void rtmsg_ifinfo(int type, struct net_device *dev, unsigned change)
 	int err = -ENOBUFS;
 	size_t if_info_size;
 	#ifdef CONFIG_MTK_NET_LOGGING  
-    printk(KERN_INFO "[mtk_net][rtnetlink]rtmsg_ifinfo type:%d, dev:%s, change:%u, pid = %d", 
-		type, dev->name, change, current->pid);
+    /* B8000: rtnetlink 追踪 printk 关掉（每次 netdev up/down 都打） */
     #endif
 	skb = nlmsg_new((if_info_size = if_nlmsg_size(dev, 0)), GFP_KERNEL);
 	if (skb == NULL)

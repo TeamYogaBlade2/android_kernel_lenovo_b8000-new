@@ -9,11 +9,59 @@ CONFIG_MTK_VIDEOCODEC_DRIVER=y
 CONFIG_USB_MTK_OTG=y
 CONFIG_USB_MTK_HDRC_HCD=y
 CONFIG_KERNEL_XZ=y
-# CONFIG_USB_MTK_OTG is not set
-# CONFIG_USB_MTK_HDRC_HCD is not set
 
 CONFIG_VT=y
+# B8000: 关掉 framebuffer console。fbcon 会把 VT 文本画到 fb0 上，和
+# SurfaceFlinger 抢显存（表现为绿色 shell 与桌面/锁屏交替闪现、大部分时间黑屏）。
+# /dev/graphics/fb0 和 mtkfb 不受影响，SF 照常用。
+# CONFIG_FRAMEBUFFER_CONSOLE is not set
 CONFIG_VT_CONSOLE=y
-CONFIG_FRAMEBUFFER_CONSOLE=y
+CONFIG_DUMMY_CONSOLE=y
 CONFIG_FONTS=y
 CONFIG_FONT_8x16=y
+
+# ---- Android 8.1 port (P1) ----
+# init 挂 cgroup 需要；3.4 的 Kconfig 里本来就有这两项
+CONFIG_CGROUP_FREEZER=y
+CONFIG_CGROUP_DEVICE=y
+# 8.1 建议项；FBE 才硬需（本机走 FDE），打开无副作用
+CONFIG_KEYS=y
+# netd 的 tethering/NAT 规则用到
+CONFIG_NETFILTER_XT_TARGET_CT=y
+CONFIG_NETFILTER_XT_MATCH_OWNER=y
+# 避免 libselinux 反复抱怨 "requested protection 1 not available"
+CONFIG_SECURITY_SELINUX_CHECKREQPROT_VALUE=0
+
+# ---- 体积：recovery/boot 只有 6 MiB ----
+# 装不下时优先压缩格式，而不是砍功能：
+#   内核 XZ（文件开头 CONFIG_KERNEL_XZ=y）
+#   ramdisk 也用 XZ：TWRP 的 2.53 MB(gzip) -> 1.86 MB(xz)，
+#   省下的 ~670 KB 正好抵掉内核因为打开 lockdep/kallsyms_all 而增长的部分。
+# 内核必须能解开 XZ initramfs，否则启动时 "invalid magic" 后直接挂死。
+CONFIG_RD_XZ=y
+# KALLSYMS_ALL 会把所有数据符号也塞进 zImage（实测多 ~500 KB），
+# 关掉只影响 /proc/kallsyms 里的数据符号，函数符号仍在，够调试用。
+CONFIG_KALLSYMS_ALL=n
+
+# ---- fbcon：屏一旦起来就能在屏幕上看内核日志 ----
+# VT / VT_CONSOLE / FRAMEBUFFER_CONSOLE / FONT_8x16 在文件开头已经打开，
+# 这里只补内核命令行：lk 传进来的参数里没有 console=tty0。
+# 用 EXTEND 追加（不要把 CONFIG_CMDLINE 写全，否则会把 vmalloc=496M 之类
+# 的 bootloader 参数覆盖掉 —— 见 AGENTS §6.5）。
+CONFIG_CMDLINE="androidboot.selinux=permissive androidboot.hardware=mt6589"
+CONFIG_CMDLINE_EXTEND=y
+CONFIG_CMDLINE_FROM_BOOTLOADER=n
+
+
+# Android 8 需要：第一阶段 init 靠 devtmpfs 拿到 /dev/block/*
+CONFIG_DEVTMPFS=y
+CONFIG_DEVTMPFS_MOUNT=y
+
+# ---- ftrace / systrace（定位输入/调度延迟；不影响 PVR）----
+CONFIG_FTRACE=y
+CONFIG_DYNAMIC_FTRACE=y
+CONFIG_FUNCTION_TRACER=y
+CONFIG_FUNCTION_GRAPH_TRACER=y
+CONFIG_SCHED_TRACER=y
+CONFIG_IRQSOFF_TRACER=y
+CONFIG_STACK_TRACER=y

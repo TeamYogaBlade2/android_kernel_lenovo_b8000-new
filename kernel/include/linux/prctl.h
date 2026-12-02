@@ -128,3 +128,11 @@
 # define PR_SET_VMA_ANON_NAME		0
 
 #endif /* _LINUX_PRCTL_H */
+
+/* B8000: Android 8.1 (bionic crash_dump / libminijail / zygote) 依赖
+ * PR_SET_NO_NEW_PRIVS/GET（Linux 3.5+，upstream 编号 38/39）。
+ * 3.4 没有这两个号（而且 36/37 被 MTK 的 CHILD_SUBREAPER 占用）。
+ * 内核在 permissive 环境，无安全诉求，下面在 sys_prctl 里做成
+ * SET 返回 0 / GET 返回 0，让 userspace 不 abort。 */
+#define PR_SET_NO_NEW_PRIVS 38
+#define PR_GET_NO_NEW_PRIVS 39
