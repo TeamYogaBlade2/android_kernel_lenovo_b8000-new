@@ -68,6 +68,9 @@ struct wake_lock accdet_timer_lock;
 
 static struct work_struct accdet_work;
 static struct workqueue_struct * accdet_workqueue = NULL;
+/* set by the EINT handler; the ACCDET AB lines read "no device" (3) for
+ * plain 3-pole plugs on this jack, even though the plug is physically in. */
+static bool b8000_plug_present = false;
 
 static int long_press_time;
 
@@ -348,6 +351,7 @@ static void accdet_eint_work_callback(struct work_struct *work)
    
     if (cur_eint_state == EINT_PIN_PLUG_IN) {
 		ACCDET_DEBUG("[Accdet]EINT func :plug-in\n");
+		b8000_plug_present = true;
 		mutex_lock(&accdet_eint_irq_sync_mutex);
 		eint_accdet_sync_flag = 1;
 		mutex_unlock(&accdet_eint_irq_sync_mutex);
@@ -379,10 +383,17 @@ static void accdet_eint_work_callback(struct work_struct *work)
 		#endif  
 		//enable ACCDET unit
 			enable_accdet(ACCDET_SWCTRL_EN); 
+		/* The PMIC ACCDET interrupt does not reliably fire after the
+		 * unit is re-enabled from this EINT handler (disable_accdet()
+		 * clears INT_CON_ACCDET), so run the cable-type check once
+		 * explicitly after the AB inputs have settled. */
+		msleep(200);
+		queue_work(accdet_workqueue, &accdet_work);
     } else {
 //EINT_PIN_PLUG_OUT
 			//Disable ACCDET
 		ACCDET_DEBUG("[Accdet]EINT func :plug-out\n");
+		b8000_plug_present = false;
 		mutex_lock(&accdet_eint_irq_sync_mutex);
 		eint_accdet_sync_flag = 0;
 		mutex_unlock(&accdet_eint_irq_sync_mutex);
@@ -659,6 +670,12 @@ static void accdet_workqueue_func(void)
 int accdet_irq_handler(void)
 {
 	int i = 0;
+
+	/* cust_pmic_interrupt_en_setting() enables the PMIC ACCDET IRQ at
+	 * boot; it can fire before accdet_probe() has created the workqueue. */
+	if (!accdet_workqueue)
+		return 1;
+
 	if((pmic_pwrap_read(ACCDET_IRQ_STS) & IRQ_STATUS_BIT)) {
 		clear_accdet_interrupt();
 	}
@@ -1205,8 +1222,17 @@ static void accdet_work_callback(struct work_struct *work)
 
     wake_lock(&accdet_irq_lock);
     check_cable_type();
-	
-	mutex_lock(&accdet_eint_irq_sync_mutex);
+
+    if (b8000_plug_present && cable_type == NO_DEVICE) {
+        /* 3-pole plugs leave the ACCDET hook/mic line floating on this
+         * jack (AB=3) even though the EINT saw a real insertion.  Report
+         * plain headphones so the HAL can mute the speaker and use the
+         * jack; a 4-pole headset whose mic is detected stays HEADSET_MIC. */
+        cable_type = HEADSET_NO_MIC;
+        accdet_status = HOOK_SWITCH;
+    }
+
+    mutex_lock(&accdet_eint_irq_sync_mutex);
     if(1 == eint_accdet_sync_flag) {
 		switch_set_state((struct switch_dev *)&accdet_data, cable_type);
     }else {

@@ -1645,7 +1645,7 @@ int do_execve(const char *filename,
     int retry = 3;
     do{
         ret = do_execve_common(filename, argv, envp, regs);
-        printk(KERN_DEBUG"[exec] %s(%d)\n", filename, retry);
+        /* B8000: exec 追踪 printk 关掉（同上，fills the printk ring with process spam） */
     }while( -999 == ret && retry-- > 0);
 	return ret;
 }

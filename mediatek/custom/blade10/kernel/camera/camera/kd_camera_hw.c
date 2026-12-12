@@ -969,6 +969,13 @@ else if(currSensorName && (0 == strcmp(SENSOR_DRVNAME_A5142_MIPI_RAW,currSensorN
             if(mt_set_gpio_out(pinSet_mainf[pinSetIdx][IDX_PS_CMPDN],pinSet_mainf[pinSetIdx][IDX_PS_CMPDN+IDX_PS_OFF])){PK_DBG("[CAMERA LENS] set gpio failed!! \n");}
         }
 
+        /* 对齐原厂 4.4：1.2V 数字电源用 VGP5@1200，先于 VCAM_IO 上电 */
+        if(TRUE != hwPowerOn(CAMERA_POWER_VCAM_1V2, VOL_1200,mode_name))
+        {
+            PK_DBG("[CAMERA SENSOR] Fail to enable 1.2V power\n");
+            goto _kdCISModulePowerOn_exit_;
+        }
+        mdelay(10);
         if(TRUE != hwPowerOn(CAMERA_POWER_VCAM_D2, VOL_1800,mode_name))
         {
             PK_DBG("[CAMERA SENSOR] Fail to enable digital power\n");
@@ -991,29 +998,24 @@ else if(currSensorName && (0 == strcmp(SENSOR_DRVNAME_A5142_MIPI_RAW,currSensorN
             goto _kdCISModulePowerOn_exit_;
         } 
 	 	mdelay(50);
-        if(TRUE != hwPowerOn(CAMERA_POWER_VCAM_D, VOL_1800,mode_name))//ov8825 8830
-        {
-             PK_DBG("[CAMERA SENSOR] Fail to enable digital power\n");
-             //return -EIO;
-             goto _kdCISModulePowerOn_exit_;
-        }
+        /* 原厂 4.4 不打开 VCAM_D(VGP1)；8.1 打开到 1.8V 会挡住 VCM，
+         * 见 b8000-work/CAMERA-PORT.md §10.8 */
     
         // wait power to be stable 
         mdelay(5); 
 	      
-        //enable active sensor
-        //RST pin
+                //enable active sensor（顺序对齐原厂 4.4：RST 先上，PDN 后上）
         if (GPIO_CAMERA_INVALID != pinSet_mainf[pinSetIdx][IDX_PS_CMRST]) {
-            //PDN pin
             if(mt_set_gpio_mode(pinSet_mainf[pinSetIdx][IDX_PS_CMPDN],pinSet_mainf[pinSetIdx][IDX_PS_CMPDN+IDX_PS_MODE])){PK_DBG("[CAMERA LENS] set gpio mode failed!! \n");}
             if(mt_set_gpio_dir(pinSet_mainf[pinSetIdx][IDX_PS_CMPDN],GPIO_DIR_OUT)){PK_DBG("[CAMERA LENS] set gpio dir failed!! \n");}
-            if(mt_set_gpio_out(pinSet_mainf[pinSetIdx][IDX_PS_CMPDN],pinSet_mainf[pinSetIdx][IDX_PS_CMPDN+IDX_PS_ON])){PK_DBG("[CAMERA LENS] set gpio failed!! \n");}
-	     mdelay(5); 		
             if(mt_set_gpio_mode(pinSet_mainf[pinSetIdx][IDX_PS_CMRST],pinSet_mainf[pinSetIdx][IDX_PS_CMRST+IDX_PS_MODE])){PK_DBG("[CAMERA SENSOR] set gpio mode failed!! \n");}
             if(mt_set_gpio_dir(pinSet_mainf[pinSetIdx][IDX_PS_CMRST],GPIO_DIR_OUT)){PK_DBG("[CAMERA SENSOR] set gpio dir failed!! \n");}
+            /* 4.4 出货内核：先拉 RST，再拉 PDN */
             if(mt_set_gpio_out(pinSet_mainf[pinSetIdx][IDX_PS_CMRST],pinSet_mainf[pinSetIdx][IDX_PS_CMRST+IDX_PS_ON])){PK_DBG("[CAMERA SENSOR] set gpio failed!! \n");}
-	     mdelay(10); 
-            //if(mt_set_gpio_out(pinSet_mainf[pinSetIdx][IDX_PS_CMPDN],pinSet_mainf[pinSetIdx][IDX_PS_CMPDN+IDX_PS_ON])){PK_DBG("[CAMERA LENS] set gpio failed!! \n");}	
+            mdelay(5);
+            if(mt_set_gpio_out(pinSet_mainf[pinSetIdx][IDX_PS_CMPDN],pinSet_mainf[pinSetIdx][IDX_PS_CMPDN+IDX_PS_ON])){PK_DBG("[CAMERA LENS] set gpio failed!! \n");}
+            mdelay(10);
+//if(mt_set_gpio_out(pinSet_mainf[pinSetIdx][IDX_PS_CMPDN],pinSet_mainf[pinSetIdx][IDX_PS_CMPDN+IDX_PS_ON])){PK_DBG("[CAMERA LENS] set gpio failed!! \n");}	
             			
         }
 	 	mdelay(20); 
@@ -1045,9 +1047,8 @@ else if(currSensorName && (0 == strcmp(SENSOR_DRVNAME_A5142_MIPI_RAW,currSensorN
             //return -EIO;
             goto _kdCISModulePowerOn_exit_;
         }     	
-        if(TRUE != hwPowerDown(CAMERA_POWER_VCAM_D, mode_name)) {
-            PK_DBG("[CAMERA SENSOR] Fail to OFF digital power\n");
-            //return -EIO;
+        if(TRUE != hwPowerDown(CAMERA_POWER_VCAM_1V2, mode_name)) {
+            PK_DBG("[CAMERA SENSOR] Fail to OFF 1.2V power\n");
             goto _kdCISModulePowerOn_exit_;
         }
         if(TRUE != hwPowerDown(CAMERA_POWER_VCAM_D2,mode_name))

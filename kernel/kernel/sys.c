@@ -2163,6 +2163,14 @@ SYSCALL_DEFINE5(prctl, int, option, unsigned long, arg2, unsigned long, arg3,
 		case PR_SET_VMA:
 			error = prctl_set_vma(arg2, arg3, arg4, arg5);
 			break;
+		case PR_SET_NO_NEW_PRIVS:
+			/* B8000: 3.4 无 no_new_privs 语义；permissive 下直接成功，
+			 * 避免 8.1 的 crash_dump32 / libminijail / zygote abort。 */
+			error = (arg2 == 1 && arg3 == 0 && arg4 == 0 && arg5 == 0) ? 0 : -EINVAL;
+			break;
+		case PR_GET_NO_NEW_PRIVS:
+			error = put_user(0, (int __user *)arg2);
+			break;
 		default:
 			error = -EINVAL;
 			break;

@@ -42,6 +42,29 @@ static int process_sdio_pending_irqs(struct mmc_host *host)
 	 */
 	func = card->sdio_single_irq;
 	if (func && host->sdio_irq_pending) {
+		static int spurious;
+		unsigned char pending = 0;
+		int r = mmc_io_rw_direct(card, 0, 0, SDIO_CCCR_INTx, 0,
+					 &pending);
+		if (r == 0 && pending == 0) {
+			/*
+			 * B8000: the MT6628 can hold EINT9 low while CCCR_INTx
+			 * reports no pending function interrupt (WHISR is also 0).
+			 * The SDIO IRQ thread then spins at ~10k IRQ/s.  After a
+			 * burst of such spurious IRQs, stop using the hardware
+			 * interrupt and let sdio_irq_thread poll CCCR instead.
+			 */
+			if (++spurious > 100) {
+				pr_info("b8000sdio: spurious IRQ storm, "
+					"switch to polling\n");
+				host->caps &= ~MMC_CAP_SDIO_IRQ;
+				if (host->ops->enable_sdio_irq)
+					host->ops->enable_sdio_irq(host, 0);
+				return 0;
+			}
+		} else {
+			spurious = 0;
+		}
 		func->irq_handler(func);
 		return 1;
 	}

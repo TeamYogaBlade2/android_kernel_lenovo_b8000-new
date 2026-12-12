@@ -15,6 +15,9 @@
 #include "../camera/kd_camera_hw.h"
 
 #define LENS_I2C_BUSNUM 1
+/* 0x18 是 8 位写地址；FM50AF_i2c_probe() 里会做 "addr >>= 1" 变成
+ * 7 位的 0x0c（4.4 出货内核 0xc046418c 也是同样的 lsr #1）。
+ * 这里千万不要直接写 0x0c，否则 probe 再右移一次变成 0x06，i2c 全 NACK。 */
 static struct i2c_board_info __initdata kd_lens_dev={ I2C_BOARD_INFO("FM50AF", 0x18)};
 
 
@@ -74,7 +77,21 @@ static int s4FM50AF_WriteReg(u16 a_u2Data)
 {
     int  i4RetValue = 0;
 
-    char puSendCmd[2] = {(char)(a_u2Data >> 4) , (char)(((a_u2Data & 0xF) << 4)+g_sr)};
+    /* 原厂 4.4 出货内核的格式（反汇编 0xc0463c64）：
+     *   byte0 = 0xC4 | ((data >> 8) & 0x03)
+     *   byte1 = data & 0xFF
+     * 8.1 源码树原来的 {data>>4, (data&0xF)<<4|sr} 不是这颗芯片的命令格式，
+     * 见 b8000-work/CAMERA-PORT.md §10.8.4。 */
+    char puSendCmd[2] = {(char)(0xC4 | ((a_u2Data >> 8) & 0x03)),
+                         (char)(a_u2Data & 0xFF)};
+    {
+        static int dbg;
+        if (dbg < 40) {
+            FM50AFDB("[FM50AF] wr %u -> %02x %02x\n", a_u2Data,
+                     (unsigned char)puSendCmd[0], (unsigned char)puSendCmd[1]);
+            dbg++;
+        }
+    }
 
     //FM50AFDB("[FM50AF] g_sr %d, write %d \n", g_sr, a_u2Data);
     g_pstFM50AF_I2Cclient->ext_flag |= I2C_A_FILTER_MSG;
@@ -86,6 +103,21 @@ static int s4FM50AF_WriteReg(u16 a_u2Data)
         return -1;
     }
 
+    return 0;
+}
+
+/* 原样发 2 字节命令（原厂 4.4 的 FM50AF_Open 用它做初始化） */
+static int s4FM50AF_WriteRaw(u8 b0, u8 b1)
+{
+    char buf[2];
+
+    buf[0] = (char)b0;
+    buf[1] = (char)b1;
+    g_pstFM50AF_I2Cclient->ext_flag |= I2C_A_FILTER_MSG;
+    if (i2c_master_send(g_pstFM50AF_I2Cclient, buf, 2) < 0) {
+        FM50AFDB("[FM50AF] raw I2C send failed!! \n");
+        return -1;
+    }
     return 0;
 }
 
@@ -288,11 +320,26 @@ static int FM50AF_Open(struct inode * a_pstInode, struct file * a_pstFile)
     FM50AFDB("[FM50AF] FM50AF_Open - Start\n");
 
 
+    /* 原厂 4.4 只有一个打开者；8.1 的相机桥里 host 进程会一直占着 /dev/FM50AF
+     * （proxy 的 release/close 是 no-op），导致之后每个相机会话的
+     * LensDrv::init() open() 都 EBUSY -> m_pMcuDrv=NULL -> AF 完全不动。
+     * 允许重复打开即可；驱动状态本来就是全局的。 */
+#if 0
     if(g_s4FM50AF_Opened)
     {
         FM50AFDB("[FM50AF] the device is opened \n");
         return -EBUSY;
     }
+#endif
+
+    /* 4.4 出货内核 FM50AF_Open @0xc0463d74 从静态表 0xc0716360 依次发
+     * 4 条命令：94 46、9c 6e、a4 84、8c 63。8.1 源码树/我们之前的补丁漏了
+     * 第 3 条 a4 84——i2c 会 ACK、寄存器也回显，但 VCM 不进工作模式，
+     * 表现为“位置在变、镜片不动”（2026-12-02 静态对照 kernel44.raw）。 */
+    s4FM50AF_WriteRaw(0x94, 0x46);
+    s4FM50AF_WriteRaw(0x9c, 0x6e);
+    s4FM50AF_WriteRaw(0xa4, 0x84);
+    s4FM50AF_WriteRaw(0x8c, 0x63);
 
     spin_lock(&g_FM50AF_SpinLock);
     g_s4FM50AF_Opened = 1;

@@ -331,8 +331,16 @@ PVRSRV_ERROR IonImportBufferAndAcquirePhysAddr(IMG_HANDLE hIonDev,
 		struct sg_table *psSgTable;
 
 		psImportData->apsIonHandle[i] = ion_import_dma_buf(psIonClient, fd);
-		if (psImportData->apsIonHandle[i] == IMG_NULL)
+		if (IS_ERR_OR_NULL(psImportData->apsIonHandle[i]))
 		{
+			/* ion_import_dma_buf() returns ERR_PTR(-EINVAL), not NULL,
+			 * when the fd is stale or not an ION buffer.  Feeding that
+			 * error pointer to ion_sg_table() makes ion_handle_validate()
+			 * dereference 0xfffffea and panics the kernel (watched on
+			 * SurfaceFlinger's binder thread during EGLImage import).
+			 * Clear the slot so exitFailImport doesn't ion_free() the
+			 * error pointer, and report the failure to userspace. */
+			psImportData->apsIonHandle[i] = IMG_NULL;
 			eError = PVRSRV_ERROR_BAD_MAPPING;
 			goto exitFailImport;
 		}

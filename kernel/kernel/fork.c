@@ -1685,7 +1685,9 @@ long do_fork(unsigned long clone_flags,
 #ifdef CONFIG_SCHEDSTATS
 		/* mt shceduler profiling*/
 		save_mtproc_info(p, sched_clock());
-		printk(KERN_DEBUG "[%d:%d:%s] fork [%d:%d:%s] flag=0x%lx\n", current->tgid, current->pid, current->comm, p->tgid, p->pid, p->comm, clone_flags);
+		/* B8000: fork 追踪 printk 关掉 —— 每秒几十行，会把 128 KB 的
+		 * printk 环形缓冲（以及 /cache/kmsg.log）冲满，真正的驱动日志
+		 * 根本留不住。schedstats 本身仍然照常工作。 */
 #endif
 		wake_up_new_task(p);
 

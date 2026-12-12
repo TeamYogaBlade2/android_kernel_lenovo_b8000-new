@@ -59,7 +59,7 @@ CONFIG_PANIC_TIMEOUT=1
 # CONFIG_DEVMEM is not set
 # CONFIG_DEVKMEM is not set
 
-CONFIG_CMDLINE="console=tty0 console=ttyMT3,921600n1 vmalloc=496M slub_max_order=0"
+CONFIG_CMDLINE="androidboot.selinux=permissive androidboot.hardware=mt6589"
 CONFIG_CMDLINE_EXTEND=y
 # CONFIG_CFG80211_DEBUGFS is not set
 # CONFIG_LIB80211_DEBUG is not set
@@ -82,7 +82,7 @@ CONFIG_CMDLINE_EXTEND=y
 # CONFIG_CONTEXT_SWITCH_TRACER is not set
 # CONFIG_GENERIC_TRACER is not set
 # CONFIG_TRACING is not set
-# CONFIG_FTRACE is not set
+CONFIG_FTRACE=y
 # CONFIG_ENABLE_DEFAULT_TRACERS is not set
 # CONFIG_TRACEPOINTS is not set
 # CONFIG_DEBUG_MEMORY_INIT is not set
@@ -156,3 +156,7 @@ CONFIG_CMDLINE_EXTEND=y
 
 # MTK printk controller
 # CONFIG_MT_PRINTK_UART_CONSOLE is not set
+
+# Android 8 需要：第一阶段 init 靠 devtmpfs 拿到 /dev/block/*
+CONFIG_DEVTMPFS=y
+CONFIG_DEVTMPFS_MOUNT=y

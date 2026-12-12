@@ -1128,7 +1128,7 @@ static int sock_close(struct inode *inode, struct file *filp)
 		return 0;
 	}
     #ifdef CONFIG_MTK_NET_LOGGING 
-	printk(KERN_INFO "[mtk_net][socekt]socket_close[%lu] \n",inode->i_ino); 
+	/* B8000: MTK socket 追踪 printk 关掉，避免冲掉驱动日志 */
 	#endif
 	sock_release(SOCKET_I(inode));
 	
@@ -1645,7 +1645,7 @@ out:
       if( (err>=0)&& newsock && SOCK_INODE(newsock) )
       {
 	    	#ifdef CONFIG_MTK_NET_LOGGING 
-	    printk( "socket_accept[%lu]:fd=%d \n",SOCK_INODE(newsock)->i_ino,err);
+	    /* B8000: 同上 */
 	   #endif
 
 #ifdef CONFIG_UNIX_SOCKET_TRACK_TOOL	        

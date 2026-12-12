@@ -28,6 +28,8 @@
 #include <linux/musb/mtk_musb.h>
 #include <linux/dma-mapping.h>
 #include <linux/platform_device.h>
+#include <linux/proc_fs.h>
+#include <linux/seq_file.h>
 #include <linux/musb/musbhsdma.h>
 #include <cust_gpio_usage.h>
 #include <mach/upmu_common.h>
@@ -326,6 +328,49 @@ static void usb_check_connect(void)
         mt_usb_connect();
 #endif
 }
+
+/*
+ * B8000 diagnostics: read-only state dump for /proc/b8000_usb.
+ *
+ * Rationale: this unit's OTG ID EINT (GPIO57, channel 5) never fires, the same
+ * dead-EINT problem that broke touch and the SD-card detect.  The PMIC charger
+ * detection path is equally opaque, and Android gives us no adb port until the
+ * gadget is configured - a chicken-and-egg problem while debugging USB.
+ *
+ * This file exposes the state the driver *would* act on.  Everything here runs
+ * only when the file is read; there is deliberately NO periodic polling, no
+ * GPIO/PMIC access from a timer or workqueue: upmu_is_chr_det() talks to the
+ * PMIC over the slow PMIC bus without taking its lock, and calling it from a
+ * heartbeat risks corrupting PMIC transactions from the battery thread.
+ */
+static int b8000_usb_show(struct seq_file *m, void *v)
+{
+	seq_printf(m, "cable_mode=%u in_ipo_off=%d\n", cable_mode,
+		   mtk_musb ? (int)mtk_musb->in_ipo_off : -1);
+	if (mtk_musb) {
+		seq_printf(m, "is_host=%d is_ready=%d power=%d\n",
+			   (int)mtk_musb->is_host, (int)mtk_musb->is_ready,
+			   (int)mtk_musb->power);
+		seq_printf(m, "usb_cable_connected=%d\n",
+			   usb_cable_connected() ? 1 : 0);
+	}
+	seq_printf(m, "iddig_gpio%d=%d\n", GPIO_OTG_IDDIG_EINT_PIN,
+		   mt_get_gpio_in(GPIO_OTG_IDDIG_EINT_PIN) ? 1 : 0);
+	return 0;
+}
+
+static int b8000_usb_open(struct inode *inode, struct file *file)
+{
+	return single_open(file, b8000_usb_show, NULL);
+}
+
+static const struct file_operations b8000_usb_fops = {
+	.owner		= THIS_MODULE,
+	.open		= b8000_usb_open,
+	.read		= seq_read,
+	.llseek		= seq_lseek,
+	.release	= single_release,
+};
 
 bool is_switch_charger(void)
 {
@@ -783,6 +828,9 @@ static struct platform_driver mt_usb_driver = {
 static int __init usb20_init(void)
 {
 	DBG(0,"usb20 init\n");
+
+	/* B8000: userspace-readable USB state (Android has no adb yet) */
+	proc_create("b8000_usb", 0, NULL, &b8000_usb_fops);
 
 #ifdef FPGA_PLATFORM
     add_usb_i2c_driver();

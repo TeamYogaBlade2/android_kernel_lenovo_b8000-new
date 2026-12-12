@@ -1280,6 +1280,26 @@ void mt_fixup(struct tag *tags, char **cmdline, struct meminfo *mi)
                /* ATAG_NONE actual size */
                (uint32_t)(none_tag) - (uint32_t)(tag_next(cmdline_tag)) + 8);
     }
+
+#ifdef MTK_KERNEL_POWER_OFF_CHARGING
+    /* AOSP init chooses between a normal boot and the charger UI from
+     * ro.boot.mode, i.e. the "androidboot.mode=charger" cmdline token.
+     * MTK's LK only reports a KPOC boot through ATAG_BOOT (g_boot_mode)
+     * plus the legacy "kernel_charging_boot" token, which the stock 4.2
+     * init understood but AOSP 8.1 does not.  Translate the boot mode
+     * here, otherwise plugging a charger into a powered-off unit boots
+     * the whole framework instead of showing the charging animation.
+     */
+    if (g_boot_mode == KERNEL_POWER_OFF_CHARGING_BOOT ||
+        g_boot_mode == LOW_POWER_OFF_CHARGING_BOOT) {
+        if (!strstr(*cmdline, "androidboot.mode=charger") &&
+            strlen(*cmdline) + sizeof(" androidboot.mode=charger") <
+            COMMAND_LINE_SIZE)
+            strcat(*cmdline, " androidboot.mode=charger");
+        printk("mt_fixup: power-off charging boot (mode %d), cmdline: %s\n",
+               g_boot_mode, *cmdline);
+    }
+#endif
 #endif
 }
 

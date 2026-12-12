@@ -58,8 +58,21 @@ static HLIST_HEAD(binder_dead_nodes);
 
 static struct dentry *binder_debugfs_dir_entry_root;
 static struct dentry *binder_debugfs_dir_entry_proc;
-static struct binder_node *binder_context_mgr_node;
-static uid_t binder_context_mgr_uid = -1;
+/* B8000: Android 8 需要 3 个互相独立的 binder 上下文
+ * (binder / hwbinder / vndbinder)。原来这里是全局单例，只能有一个
+ * context manager，导致 hwservicemanager 和 servicemanager 冲突。
+ * 现在按打开的设备节点分配上下文。 */
+#define BINDER_DEV_NUM 3
+struct binder_context {
+	struct binder_node *mgr_node;
+	uid_t mgr_uid;
+};
+static struct binder_context binder_contexts[BINDER_DEV_NUM] = {
+	{ .mgr_node = NULL, .mgr_uid = -1 },
+	{ .mgr_node = NULL, .mgr_uid = -1 },
+	{ .mgr_node = NULL, .mgr_uid = -1 },
+};
+static struct miscdevice binder_miscdevs[BINDER_DEV_NUM];
 static int binder_last_id;
 static struct workqueue_struct *binder_deferred_workqueue;
 static pid_t system_server_pid;
@@ -503,6 +516,7 @@ struct binder_proc {
 	int requested_threads_started;
 	int ready_threads;
 	long default_priority;
+	struct binder_context *context;
 	struct dentry *debugfs_entry;
 #ifdef RT_PRIO_INHERIT
 	unsigned long default_rt_prio:16;
@@ -2166,8 +2180,9 @@ static int binder_inc_node(struct binder_node *node, int strong, int internal,
 		if (internal) {
 			if (target_list == NULL &&
 			    node->internal_strong_refs == 0 &&
-			    !(node == binder_context_mgr_node &&
-			    node->has_strong_ref)) {
+			    !(node->proc && node->proc->context &&
+			      node->proc->context->mgr_node == node &&
+			      node->has_strong_ref)) {
 				printk(KERN_ERR "binder: invalid inc strong "
 					"node for %d\n", node->debug_id);
 				return -EINVAL;
@@ -2286,7 +2301,7 @@ static struct binder_ref *binder_get_ref_for_node(struct binder_proc *proc,
 	rb_link_node(&new_ref->rb_node_node, parent, p);
 	rb_insert_color(&new_ref->rb_node_node, &proc->refs_by_node);
 
-	new_ref->desc = (node == binder_context_mgr_node) ? 0 : 1;
+	new_ref->desc = (proc->context && node == proc->context->mgr_node) ? 0 : 1;
 	for (n = rb_first(&proc->refs_by_desc); n != NULL; n = rb_next(n)) {
 		ref = rb_entry(n, struct binder_ref, rb_node_desc);
 		if (ref->desc > new_ref->desc)
@@ -2737,7 +2752,7 @@ static void binder_transaction(struct binder_proc *proc,
 			}
 			target_node = ref->node;
 		} else {
-			target_node = binder_context_mgr_node;
+			target_node = proc->context->mgr_node;
 			if (target_node == NULL) {
 #ifdef MTK_BINDER_DEBUG
 				binder_user_error("binder: %d:%d "
@@ -3351,10 +3366,10 @@ int binder_thread_write(struct binder_proc *proc, struct binder_thread *thread,
 			if (get_user(target, (uint32_t __user *)ptr))
 				return -EFAULT;
 			ptr += sizeof(uint32_t);
-			if (target == 0 && binder_context_mgr_node &&
+			if (target == 0 && proc->context->mgr_node &&
 			    (cmd == BC_INCREFS || cmd == BC_ACQUIRE)) {
 				ref = binder_get_ref_for_node(proc,
-					       binder_context_mgr_node);
+					       proc->context->mgr_node);
 				if (ref->desc != target) {
 					binder_user_error("binder: %d:"
 						"%d tried to acquire "
@@ -4332,6 +4347,39 @@ static unsigned int binder_poll(struct file *filp,
 	return 0;
 }
 
+/* B8000: SET_CONTEXT_MGR / SET_CONTEXT_MGR_EXT 共用 */
+static int binder_set_context_mgr(struct binder_proc *proc)
+{
+	if (proc->context->mgr_node != NULL) {
+		printk(KERN_ERR "binder: BINDER_SET_CONTEXT_MGR already set\n");
+		return -EBUSY;
+	}
+	if (security_binder_set_context_mgr(proc->tsk) < 0)
+		return -EPERM;
+	if (proc->context->mgr_uid != -1) {
+		if (proc->context->mgr_uid != current->cred->euid) {
+			printk(KERN_ERR "binder: BINDER_SET_CONTEXT_MGR bad uid %d != %d\n",
+			       current->cred->euid, proc->context->mgr_uid);
+			return -EPERM;
+		}
+	} else {
+		proc->context->mgr_uid = current->cred->euid;
+	}
+	proc->context->mgr_node = binder_new_node(proc, NULL, NULL);
+	if (proc->context->mgr_node == NULL)
+		return -ENOMEM;
+#ifdef BINDER_MONITOR
+	strcpy(proc->context->mgr_node->name, "servicemanager");
+	printk(KERN_INFO "binder: %d set as context mgr uid %d\n",
+	       proc->pid, proc->context->mgr_uid);
+#endif
+	proc->context->mgr_node->local_weak_refs++;
+	proc->context->mgr_node->local_strong_refs++;
+	proc->context->mgr_node->has_strong_ref = 1;
+	proc->context->mgr_node->has_weak_ref = 1;
+	return 0;
+}
+
 static long binder_ioctl(struct file *filp, unsigned int cmd, unsigned long arg)
 {
 	int ret;
@@ -4409,40 +4457,23 @@ static long binder_ioctl(struct file *filp, unsigned int cmd, unsigned long arg)
 		}
 		break;
 	case BINDER_SET_CONTEXT_MGR:
-		if (binder_context_mgr_node != NULL) {
-			printk(KERN_ERR "binder: BINDER_SET_CONTEXT_MGR already set\n");
-			ret = -EBUSY;
-			goto err;
-		}
-		ret = security_binder_set_context_mgr(proc->tsk);
+		ret = binder_set_context_mgr(proc);
 		if (ret < 0)
 			goto err;
-		if (binder_context_mgr_uid != -1) {
-			if (binder_context_mgr_uid != current->cred->euid) {
-				printk(KERN_ERR "binder: BINDER_SET_"
-				       "CONTEXT_MGR bad uid %d != %d\n",
-				       current->cred->euid,
-				       binder_context_mgr_uid);
-				ret = -EPERM;
-				goto err;
-			}
-		} else
-			binder_context_mgr_uid = current->cred->euid;
-		binder_context_mgr_node = binder_new_node(proc, NULL, NULL);
-		if (binder_context_mgr_node == NULL) {
-			ret = -ENOMEM;
+		break;
+	case BINDER_SET_CONTEXT_MGR_EXT: {
+		/* B8000: hwservicemanager 传一个 flat_binder_object（内容为 0），
+		 * 语义和老的 SET_CONTEXT_MGR 一样，只是多按对象形式传参。 */
+		struct flat_binder_object fbo;
+		if (copy_from_user(&fbo, ubuf, sizeof(fbo))) {
+			ret = -EFAULT;
 			goto err;
 		}
-#ifdef BINDER_MONITOR
-		strcpy(binder_context_mgr_node->name, "servicemanager");
-		printk(KERN_INFO "binder: %d:%d set as servicemanager uid %d\n",
-				proc->pid, thread->pid, binder_context_mgr_uid);
-#endif
-		binder_context_mgr_node->local_weak_refs++;
-		binder_context_mgr_node->local_strong_refs++;
-		binder_context_mgr_node->has_strong_ref = 1;
-		binder_context_mgr_node->has_weak_ref = 1;
+		ret = binder_set_context_mgr(proc);
+		if (ret < 0)
+			goto err;
 		break;
+	}
 	case BINDER_THREAD_EXIT:
 		binder_debug(BINDER_DEBUG_THREADS, "binder: %d:%d exit\n",
 			     proc->pid, thread->pid);
@@ -4612,6 +4643,17 @@ static int binder_open(struct inode *nodp, struct file *filp)
 		return -ENOMEM;
 	get_task_struct(current);
 	proc->tsk = current;
+	{
+		int bi;
+		proc->context = &binder_contexts[0];
+		for (bi = 0; bi < BINDER_DEV_NUM; bi++) {
+			if (binder_miscdevs[bi].minor >= 0 &&
+			    nodp->i_rdev == MKDEV(MISC_MAJOR, binder_miscdevs[bi].minor)) {
+				proc->context = &binder_contexts[bi];
+				break;
+			}
+		}
+	}
 	INIT_LIST_HEAD(&proc->todo);
 	init_waitqueue_head(&proc->wait);
 	proc->default_priority = task_nice(current);
@@ -4691,11 +4733,11 @@ static void binder_deferred_release(struct binder_proc *proc)
 	BUG_ON(proc->files);
 
 	hlist_del(&proc->proc_node);
-	if (binder_context_mgr_node && binder_context_mgr_node->proc == proc) {
+	if (proc->context->mgr_node && proc->context->mgr_node->proc == proc) {
 		binder_debug(BINDER_DEBUG_DEAD_BINDER,
 			     "binder_release: %d context_mgr_node gone\n",
 			     proc->pid);
-		binder_context_mgr_node = NULL;
+		proc->context->mgr_node = NULL;
 	}
 
 	threads = 0;
@@ -5637,10 +5679,10 @@ static const struct file_operations binder_fops = {
 	.release = binder_release,
 };
 
-static struct miscdevice binder_miscdev = {
-	.minor = MISC_DYNAMIC_MINOR,
-	.name = "binder",
-	.fops = &binder_fops
+static struct miscdevice binder_miscdevs[BINDER_DEV_NUM] = {
+	{ .minor = MISC_DYNAMIC_MINOR, .name = "binder",    .fops = &binder_fops },
+	{ .minor = MISC_DYNAMIC_MINOR, .name = "hwbinder",  .fops = &binder_fops },
+	{ .minor = MISC_DYNAMIC_MINOR, .name = "vndbinder", .fops = &binder_fops },
 };
 
 #ifdef BINDER_PERF_EVAL
@@ -6054,7 +6096,19 @@ static int __init binder_init(void)
 	if (binder_debugfs_dir_entry_root)
 		binder_debugfs_dir_entry_proc = debugfs_create_dir("proc",
 						 binder_debugfs_dir_entry_root);
-	ret = misc_register(&binder_miscdev);
+	{
+		int bi;
+		for (bi = 0; bi < BINDER_DEV_NUM; bi++) {
+			ret = misc_register(&binder_miscdevs[bi]);
+			if (ret) {
+				printk(KERN_ERR "binder: failed to register %s (%d)\n",
+				       binder_miscdevs[bi].name, ret);
+				return ret;
+			}
+			printk(KERN_INFO "binder: %s registered (minor %d)\n",
+			       binder_miscdevs[bi].name, binder_miscdevs[bi].minor);
+		}
+	}
 	if (binder_debugfs_dir_entry_root) {
 		debugfs_create_file("state",
 				    S_IRUGO,

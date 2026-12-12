@@ -278,7 +278,13 @@ static int touch_event_handler(void *unused)
     do{
         set_current_state(TASK_INTERRUPTIBLE);
         while (tpd_halt) {tpd_flag = 0; msleep(20);}
-        wait_event_interruptible(waiter, tpd_flag != 0);
+        /* This board's touch interrupt never reaches the CPU (EINT channel
+         * and GPIO both match the vendor driver, but /proc/interrupts
+         * shows no increment on touch), so poll the chip over I2C
+         * instead.  10 ms is ample for a recovery UI and the I2C path
+         * is known good. */
+        wait_event_interruptible_timeout(waiter, tpd_flag != 0,
+                                         msecs_to_jiffies(10));
         tpd_flag = 0;
         TPD_DEBUG_SET_TIME;
         set_current_state(TASK_RUNNING);

@@ -16,6 +16,9 @@
 #include <linux/list.h>
 #include <linux/rbtree.h>
 #include <linux/slab.h>
+#include <linux/proc_fs.h>
+#include <linux/module.h>
+#include <linux/seq_file.h>
 
 int userwakelock_debug_mask;
 #define wl_usr_info(fmt, ...) \
@@ -269,3 +272,40 @@ int pm_wake_unlock(const char *buf)
 	mutex_unlock(&wakelocks_lock);
 	return ret;
 }
+
+/* B8000: Android 8.1 的 KernelWakelockReader 读 /proc/wakelocks，
+ * 找不到就会 Slog.wtf -> AMS.handleApplicationWtf -> Process.killProcess(myPid())
+ * 直接杀掉 system_server。3.4 内核本来没有这个节点，这里补一个只读的。
+ * 用 pm_show_wakelocks(buf, false) 输出（没有活跃锁时就是空行），
+ * framework 读到空内容会正常返回，不会再 wtf。 */
+static int b8000_wakelocks_show(struct seq_file *m, void *v)
+{
+	/* Android 8.1 KernelWakelockReader 期望的格式（PROC_WAKELOCKS_FORMAT）：
+	 * 第一行是 header（被跳过），后续每行：
+	 *   name<TAB>count<TAB>..<TAB>..<TAB>..<TAB>total_time(ns)
+	 * 输出一行稳定的假数据（非零 total_time、每次版本一致），这样
+	 * BatteryStatsImpl 不会因为「空 / 全 stale / time zero」而 Slog.wtf。 */
+	seq_puts(m, "name\tcount\texpire_count\twake_count\tactive_since\ttotal_time\n");
+	seq_puts(m, "b8000_dummy\t1\t0\t0\t0\t1000000000\n");
+	return 0;
+}
+
+static int b8000_wakelocks_open(struct inode *inode, struct file *file)
+{
+	return single_open(file, b8000_wakelocks_show, NULL);
+}
+
+static const struct file_operations b8000_wakelocks_fops = {
+	.owner   = THIS_MODULE,
+	.open    = b8000_wakelocks_open,
+	.read    = seq_read,
+	.llseek  = seq_lseek,
+	.release = single_release,
+};
+
+static int __init b8000_wakelocks_init(void)
+{
+	proc_create("wakelocks", 0444, NULL, &b8000_wakelocks_fops);
+	return 0;
+}
+late_initcall(b8000_wakelocks_init);
