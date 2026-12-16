@@ -567,7 +567,6 @@ allow untrusted_app bmm050d:file { read open };
 allow untrusted_app dm_agent_binder:dir { read open };
 allow untrusted_app dm_agent_binder:lnk_file read;
 allow untrusted_app memsicd3416x_exec:file getattr;
-allow untrusted_app met_cmd_exec:file getattr;
 allow untrusted_app mfv_ut_exec:file getattr;
 allow untrusted_app mke2fs_exec:file getattr;
 allow untrusted_app mlcmd_exec:file getattr;

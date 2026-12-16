@@ -137,10 +137,6 @@ CONFIG_CMDLINE_EXTEND=y
 # CONFIG_LOCKDEP is not set
 # CONFIG_DEBUG_LOCKDEP is not set
 
-# MET
-# CONFIG_MTK_MET is not set
-# CONFIG_MTK_MET_PLF is not set
-
 # AEE
 # CONFIG_MTK_AEE_MRDUMP is not set
 

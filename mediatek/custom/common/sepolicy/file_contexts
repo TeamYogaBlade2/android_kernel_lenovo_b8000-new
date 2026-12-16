@@ -261,7 +261,6 @@
 /system/bin/logwrapper u:object_r:logwrapper_exec:s0
 /system/bin/memsicd3416x u:object_r:memsicd3416x_exec:s0
 /system/bin/memsicd u:object_r:memsicd_exec:s0
-/system/bin/met-cmd u:object_r:met_cmd_exec:s0
 /system/bin/mke2fs u:object_r:mke2fs_exec:s0
 /system/bin/ping6 u:object_r:ping6_exec:s0
 /system/bin/pngtest u:object_r:pngtest_exec:s0
